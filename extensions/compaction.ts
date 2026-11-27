@@ -39,7 +39,7 @@ export async function summarize(pi: ExtensionAPI, ctx: ExtensionContext, message
 	const retry = settings.getRetrySettings();
 	const retries = retry.enabled ? retry.maxRetries : 0;
 	for (let attempt = 0; ; attempt++) {
-		if (signal?.aborted) throw new Error("Operation aborted");
+		if (signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
 		try {
 			const options = {
 				...settings.getProviderRetrySettings(),
@@ -49,19 +49,19 @@ export async function summarize(pi: ExtensionAPI, ctx: ExtensionContext, message
 				disableContinuation: true,
 			};
 			const response = await ctx.modelRegistry.streamSimple(ctx.model, context, options).result();
-			if (signal?.aborted || response.stopReason === "aborted") throw new Error("Operation aborted");
+			if (signal?.aborted || response.stopReason === "aborted") throw new DOMException("Operation aborted", "AbortError");
 			if (response.stopReason === "error" || response.stopReason === "length") throw new Error(response.errorMessage || `Summary ended with ${response.stopReason}.`);
 			if (response.content.some(block => block.type === "toolCall")) throw new Error("Summary called a tool.");
 			const summary = response.content.filter(block => block.type === "text").map(block => block.text).join("\n");
 			if (!summary.trim()) throw new Error("Summary was empty.");
 			return { summary, usage: response.usage };
 		} catch (error) {
-			if (signal?.aborted || (error instanceof Error && error.message === "Operation aborted")) throw new Error("Operation aborted");
+			if (signal?.aborted || (error instanceof Error && (error.name === "AbortError" || error.message === "Operation aborted"))) throw new DOMException("Operation aborted", "AbortError");
 			if (attempt >= retries) throw error;
 			try {
 				await delay(retryDelayMs(retry, attempt + 1), undefined, { signal });
 			} catch {
-				throw new Error("Operation aborted");
+				throw new DOMException("Operation aborted", "AbortError");
 			}
 		}
 	}

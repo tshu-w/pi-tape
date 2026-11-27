@@ -12,7 +12,7 @@ Context compaction, searchable history, and memory across sessions for [Pi](http
 pi install git:github.com/tshu-w/pi-tape
 ```
 
-Requires Pi 1.0.0 or later.
+Requires Pi 1.1.0 or later.
 
 ## Compaction
 

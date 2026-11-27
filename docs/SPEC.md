@@ -28,7 +28,11 @@ Between compactions, the context only grows at its end.
 
 A compaction happens when the model asks for one (§3), when a turn ends with the context at an explicitly configured `compactAt` tokens or more (§6), when the context passes Pi's own threshold during a turn (§6), on overflow, or on `/compact`.
 
-Except on overflow, a compaction appends the summarize task to the conversation to reuse the prompt cache. A failed request, or a reply that calls a tool, is retried under Pi's `retry` settings. On overflow, Pi's native compaction and recovery flow is used instead.
+Except on overflow, a compaction appends the summarize task to the conversation to reuse the prompt cache, with `disableContinuation: true` so it does not reuse the active continuation. A failed request, or a reply that calls a tool, is retried under Pi's `retry` settings. After those attempts fail, Pi's default compaction gets one attempt, including its own retries. Cancellation and a missing model do not trigger this fallback. On overflow, Pi's native compaction and recovery flow is used directly.
+
+For `/compact` and Pi's threshold trigger, Tape yields within the existing compaction flow. A turn-end failure records one fallback for the current session and branch; Tape does not retry the appended summary while it is pending. A naturally triggered compaction consumes it first. Otherwise, Tape waits until `agent_settled` is uncancelled, idle, and has no pending messages, then requests default compaction once and waits for its completion callback. Queued messages may run before this handoff. Completion, failure, cancellation, session or branch changes, and an intervening compaction clear the pending fallback. Another extension can still cancel or replace the core compaction. A default-compaction failure does not trigger another fallback.
+
+Default compaction can resolve summary-format or input-size failures; authentication, quota, and network failures may persist and incur another request. Pi owns the fallback failure notification. This handoff requires Pi 1.1.0 or later for `agent_settled.aborted`.
 
 The summarize task is a system message followed by the user message `Write the summary now.`; for models that take no system message mid-conversation, both are one user message:
 

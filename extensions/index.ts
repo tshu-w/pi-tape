@@ -37,6 +37,17 @@ export default function (pi: ExtensionAPI) {
 	const memory = createMemory(pi);
 	let requested = false;
 	let requestSnapshot: { messages: any[]; entryIds: Set<string> } | undefined;
+	type Fallback = { sessionId: string; leafId: string | null; revision: number; signal: AbortSignal };
+	let revision = 0;
+	let pendingFallback: Fallback | undefined;
+	let yieldingFallback: Fallback | undefined;
+	const clearFallback = () => { pendingFallback = undefined; yieldingFallback = undefined; revision++; };
+	const matchesFallback = (fallback: Fallback, ctx: ExtensionContext) => {
+		if (fallback.revision !== revision || fallback.signal.aborted || fallback.sessionId !== ctx.sessionManager.getSessionId()) return false;
+		const branch = ctx.sessionManager.getBranch();
+		const index = branch.findIndex(entry => entry.id === fallback.leafId);
+		return index >= 0 && !branch.slice(index + 1).some(entry => entry.type === "compaction");
+	};
 	const projectedMessages = (ctx: ExtensionContext, projection = buildSessionProjection(ctx.sessionManager.getBranch()), edited = false) => {
 		const branch = ctx.sessionManager.getBranch();
 		const messages = memory.context(legacyContext(projection.messages, branch, projection), ctx);
@@ -142,16 +153,21 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_end", async (event, ctx) => {
 		const explicit = requested;
 		requested = false;
+		if (event.entries.some(entry => entry.type === "compaction")) { clearFallback(); return; }
+		if (pendingFallback || yieldingFallback) {
+			if (matchesFallback((pendingFallback ?? yieldingFallback)!, ctx)) return;
+			clearFallback();
+		}
 		if (event.outcome !== "completed") return;
 		const settings = nativeSettings(pi).getCompactionSettings(ctx.model);
 		const compactAt = compactSetting().compactAt;
 		if (!explicit && (!settings.enabled || compactAt === undefined || (ctx.getContextUsage()?.tokens ?? 0) < compactAt)) return;
-		if (event.entries.some(entry => entry.type === "compaction")) return;
 		const projection = { ...buildSessionProjection(ctx.sessionManager.getBranch()), entries: event.context.contextEntries, messages: event.context.contextMessages };
 		const firstKeptEntryId = cutFor(ctx, projection);
 		if (!firstKeptEntryId) return;
 		const controller = new AbortController();
 		const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
+		const fallback = { sessionId: ctx.sessionManager.getSessionId(), leafId: ctx.sessionManager.getLeafId(), revision, signal };
 		const keybindings = ctx.mode === "tui" ? getKeybindings() : undefined;
 		const unsubscribe = ctx.mode === "tui" ? ctx.ui.onTerminalInput(data => {
 			if (matchesKey(data, "escape") || keybindings!.matches(data, "app.interrupt")) {
@@ -165,7 +181,9 @@ export default function (pi: ExtensionAPI) {
 			requestSnapshot = undefined;
 			return { entries: [...event.entries, { type: "compaction" as const, ...result, firstKeptEntryId }] };
 		} catch (error) {
-			if (!signal.aborted) ctx.ui.notify(`Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+			if (signal.aborted || (error instanceof Error && error.name === "AbortError")) return;
+			if (!ctx.model) ctx.ui.notify(`Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+			else if (matchesFallback(fallback, ctx)) pendingFallback = fallback;
 		} finally {
 			unsubscribe?.();
 			if (ctx.hasUI) ctx.ui.setWorkingMessage();
@@ -173,20 +191,27 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_before_compact", async (event, ctx) => {
+		const fallback = pendingFallback ?? yieldingFallback;
+		const yieldToCore = fallback && matchesFallback(fallback, ctx);
+		if (fallback) clearFallback();
 		// Old anchors remain an effective boundary until replaced by a native compaction.
 		const legacy = prepareProjectedAnchorCompaction(event.branchEntries, event.preparation.settings, ctx.getContextUsage()?.tokens ?? event.preparation.tokensBefore, event.preparation.fileOps);
 		if (legacy) Object.assign(event.preparation, legacy);
-		if (event.reason === "overflow") return;
+		if (event.reason === "overflow" || yieldToCore) return;
 		try {
 			const result = await summarize(pi, ctx, projectedMessages(ctx), event.signal, event.customInstructions);
 			return { compaction: { ...result, firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore } };
 		} catch (error) {
-			if (!event.signal.aborted) ctx.ui.notify(`Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-			return { cancel: true };
+			if (event.signal?.aborted || (error instanceof Error && error.name === "AbortError")) return { cancel: true };
+			if (!ctx.model) {
+				ctx.ui.notify(`Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+				return { cancel: true };
+			}
 		}
 	});
-	pi.on("session_compact", () => { requestSnapshot = undefined; });
-	pi.on("session_tree", () => { requestSnapshot = undefined; requested = false; });
+	pi.on("session_compact", () => { requestSnapshot = undefined; clearFallback(); });
+	pi.on("session_compact_failed", () => { clearFallback(); });
+	pi.on("session_tree", () => { requestSnapshot = undefined; requested = false; clearFallback(); });
 
 	registerDreamRenderer(pi);
 	let noticeCtx: ExtensionContext | undefined;
@@ -198,6 +223,7 @@ export default function (pi: ExtensionAPI) {
 		if (noticeCtx) void maybeStartDream(noticeCtx.mode, Date.now(), showNotice).catch(() => {});
 	};
 	pi.on("session_start", (_event, ctx) => {
+		clearFallback();
 		requestSnapshot = undefined;
 		requested = false;
 		for (const warning of [compactSetting().warning, ...getDreamSettingsWarnings()]) {
@@ -209,7 +235,31 @@ export default function (pi: ExtensionAPI) {
 		showNotice();
 		startDream();
 	});
-	pi.on("agent_settled", () => { dreamAgentSettled(); showNotice(); startDream(); });
+	pi.on("agent_settled", async (event, ctx) => {
+		const fallback = pendingFallback;
+		if (fallback) {
+			if (event.aborted || !matchesFallback(fallback, ctx)) clearFallback();
+			else if (!ctx.model) {
+				clearFallback();
+				ctx.ui.notify("Compaction failed: No model selected.", "error");
+			} else if (ctx.isIdle() && !ctx.hasPendingMessages()) {
+				pendingFallback = undefined;
+				yieldingFallback = fallback;
+				await new Promise<void>(resolve => {
+					const done = () => {
+						if (pendingFallback === fallback || yieldingFallback === fallback) clearFallback();
+						resolve();
+					};
+					try { ctx.compact({ onComplete: done, onError: done }); }
+					catch (error) {
+						done();
+						ctx.ui.notify(`Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+					}
+				});
+			}
+		}
+		dreamAgentSettled(); showNotice(); startDream();
+	});
 	pi.on("agent_end", event => dreamAgentEnd(event.messages));
-	pi.on("session_shutdown", () => { noticeCtx = undefined; dreamSessionShutdown(); });
+	pi.on("session_shutdown", () => { clearFallback(); noticeCtx = undefined; dreamSessionShutdown(); });
 }
