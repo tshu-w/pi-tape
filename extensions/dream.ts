@@ -1,15 +1,3 @@
-/**
- * Dream — optional periodic memory consolidation.
- *
- * An interactive session that finds a run due, at its start or when it goes
- * idle, spawns a detached `pi -p` with PI_TAPE_DREAM=1. In that process
- * pi-tape extracts summaries and conversation entries recorded since the last
- * successful run, injects the dream prompt, restricts edits to the memory
- * directory, and backs up each memory file before its first edit. The first
- * interactive session that is idle after the run ends shows the result once
- * as a display-only entry.
- */
-
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -21,7 +9,6 @@ import { Text } from "@earendil-works/pi-tui";
 export const DREAM_ENV = "PI_TAPE_DREAM";
 const ENTRY_TYPE = "tape-dream";
 const HOUR_MS = 60 * 60 * 1000;
-/** At most one due check per process per interval, so idle checks stay cheap. */
 const CHECK_INTERVAL_MS = HOUR_MS;
 const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
 const RUNS_KEPT = 10;
@@ -39,7 +26,6 @@ interface DreamRun {
 	id: string;
 	since: string;
 	startedAt: string;
-	/** The dream process, to detect an exit before it records a result. */
 	pid?: number;
 	finishedAt?: string;
 	error?: string;
@@ -73,10 +59,6 @@ interface DreamNotice {
 	report?: string;
 }
 
-// ============================================================================
-// Paths, settings, state, lock
-// ============================================================================
-
 function dreamDir(): string {
 	return path.join(getAgentDir(), "tape", "dream");
 }
@@ -85,7 +67,6 @@ function reportPath(id: string): string {
 	return path.join(dreamDir(), `${id}.md`);
 }
 
-/** Backups of the memory files a run edited, by their path in the memory directory. */
 function backupDir(id: string): string {
 	return path.join(dreamDir(), id);
 }
@@ -185,7 +166,6 @@ function releaseLock(id: string): void {
 	if (readState().lastRun?.id === id) fs.rmSync(lockPath(), { force: true });
 }
 
-/** Local start time to the minute; seconds and then a counter only to avoid a collision. */
 function newRunId(now: number): string {
 	const date = new Date(now);
 	const pad = (n: number) => String(n).padStart(2, "0");
@@ -210,10 +190,6 @@ function pruneRuns(keep: number): void {
 	}
 }
 
-// ============================================================================
-// Session scanning
-// ============================================================================
-
 function sessionFilesModifiedAfter(sinceMs: number): string[] {
 	const root = path.join(getAgentDir(), "sessions");
 	const files: string[] = [];
@@ -231,7 +207,7 @@ function sessionFilesModifiedAfter(sinceMs: number): string[] {
 			const file = path.join(dirPath, name);
 			try {
 				if (fs.statSync(file).mtimeMs > sinceMs) files.push(file);
-			} catch { /* skip */ }
+			} catch {}
 		}
 	}
 	return files;
@@ -242,10 +218,8 @@ function entryTime(entry: any): number {
 	return typeof raw === "number" ? raw : Date.parse(raw);
 }
 
-/** Per session file: bytes already scanned and the times of the user messages in them. */
 const userMessageTimes = new Map<string, { offset: number; times: number[] }>();
 
-/** Counts the user's own messages after sinceMs, reading only what each session file appended since the last count. */
 async function countUserMessagesSince(sinceMs: number, enough: number): Promise<number> {
 	let count = 0;
 	for (const file of sessionFilesModifiedAfter(sinceMs)) {
@@ -338,10 +312,6 @@ export function buildDreamInput(sinceMs: number, untilMs: number): { text: strin
 	return { text: [header, ...items.map((item) => item.block)].join("\n\n"), summaries, messages, entries };
 }
 
-// ============================================================================
-// Interactive side: trigger and notice
-// ============================================================================
-
 let lastCheck = Number.NEGATIVE_INFINITY;
 
 /**
@@ -373,7 +343,6 @@ export async function maybeStartDream(mode: string, now = Date.now(), onExit?: (
 	};
 	try {
 		const out = fs.openSync(reportPath(id), "w");
-		// The user's extensions load as in any `pi -p`, so every model they use resolves.
 		const args = [process.argv[1], "-p", "--no-session", "--no-mcp", "--tools", "read,write,edit,tape"];
 		if (settings.model) args.push("--model", settings.model);
 		args.push(DREAM_REQUEST);
@@ -423,7 +392,6 @@ function processAlive(pid: number): boolean {
 	}
 }
 
-/** The last lines of a report, for a run that ended without a result. */
 function reportTail(id: string): string | undefined {
 	const text = readOptional(reportPath(id))?.replace(/\x1b\[[0-9;]*m/g, "") ?? "";
 	const tail = text.split("\n").map((line) => line.trim()).filter(Boolean).slice(-3).join(" · ");
@@ -453,7 +421,6 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 }
 
 export function registerDreamRenderer(pi: ExtensionAPI): void {
-	// Always expanded, like Pi's changelog: each file with its reason and full diff.
 	pi.registerEntryRenderer?.(ENTRY_TYPE, (entry, _options, theme) => {
 		const data = entry.data as DreamNotice;
 		const lines = [theme.fg("dim", "────────"), theme.bold("Dream"), "",
@@ -468,15 +435,10 @@ export function registerDreamRenderer(pi: ExtensionAPI): void {
 	});
 }
 
-// ============================================================================
-// Dream process side (PI_TAPE_DREAM set)
-// ============================================================================
-
 let activeRun: {
 	id: string;
 	since: string;
 	startedAt: string;
-	/** Temporary, removed when the run ends. */
 	inputDir: string;
 	indexLinesBefore: number;
 	report?: string;
@@ -505,7 +467,6 @@ function memoryDir(): string {
 	return path.join(getAgentDir(), "tape", "memory");
 }
 
-/** A path's label relative to the memory directory, or undefined when dream may not edit it. */
 function editableLabel(target: string): string | undefined {
 	const relative = path.relative(realTarget(memoryDir()), target);
 	if (relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) return relative.split(path.sep).join("/");

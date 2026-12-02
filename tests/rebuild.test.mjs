@@ -1,4 +1,3 @@
-// Context rebuild invariants — the contract documented in the design header.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -133,7 +132,6 @@ test("anchor trimming preserves system state and later tool deltas", async () =>
 	const afterCut = { role: "system", content: "", sections: { notes: "New notes" }, toolsRemoved: [{ name: "read" }], toolsAdded: [tool("edit")], timestamp: 3 };
 	const messages = [initial, beforeCut, ...longConversation(10), anchor("state", 2000), afterCut, textMessage("user", "continue")];
 	const original = structuredClone(messages);
-	// Through Pi's runner, so its handling of context hooks applies.
 	const runner = new ExtensionRunner(
 		[{ path: "pi-tape", handlers: new Map(Object.entries(handlers).map(([event, handler]) => [event, [handler]])) }],
 		createExtensionRuntime(), "/x", { getBranch: () => entriesForMessages(messages) }, undefined,

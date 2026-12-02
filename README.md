@@ -32,7 +32,7 @@ pi-tape stores memory in `<agent-dir>/tape/memory/`. `MEMORY.md` is the index lo
 
 ### Dream
 
-Dream reviews memory against past sessions and consolidates it in the background. Enable it in the global `settings.json`:
+Dream reviews memory against past sessions and consolidates it in the background. Dream is off by default. Enable it in the global `settings.json`:
 
 ```json
 "pi-tape": { "dream": { "enabled": true, "minHours": 24, "minMessages": 30, "model": null } }

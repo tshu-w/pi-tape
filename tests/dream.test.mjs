@@ -1,4 +1,3 @@
-// Dream: trigger decision, edit allowlist in a dream run, input extraction, and early exits.
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import * as fs from "node:fs";
@@ -84,7 +83,6 @@ test("a dream run edits only memory files and the next startup shows its diff on
 		assert.equal((await call("tape", { action: "compact" }))?.block, true);
 		fs.writeFileSync(index, "- new\n- see topic.md\n");
 		fs.writeFileSync(path.join(memory, "topic.md"), "details\n");
-		// A failed attempt that an automatic retry then completes.
 		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "overloaded", content: [] }] }, ctx);
 		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "## Changes\n- MEMORY.md: merged\n## Suggestions\n- AGENTS.md: keep a shared rule to avoid repetition" }] }] }, ctx);
 		handlers.agent_settled({ type: "agent_settled" }, ctx);

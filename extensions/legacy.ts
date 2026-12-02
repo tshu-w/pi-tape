@@ -18,10 +18,6 @@ function entriesFromMessages(messages: any[]): any[] {
 	}));
 }
 
-// ============================================================================
-// Context construction
-// ============================================================================
-
 function findLatestAnchorIndex(messages: any[]): { index: number; anchor: TapeAnchorData } | null {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const anchor = anchorFromMessage(messages[i]);
