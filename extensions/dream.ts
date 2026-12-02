@@ -3,7 +3,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { generateDiffString, getAgentDir, renderDiff, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	generateDiffString, getAgentDir, renderDiff,
+	type AgentEndEvent, type AgentSettledEvent, type ExtensionAPI, type ExtensionContext, type ToolCallEvent, type ToolCallEventResult,
+} from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 
 export const DREAM_ENV = "PI_TAPE_DREAM";
@@ -520,9 +523,9 @@ export function dreamPromptSection(): string | undefined {
 	return fs.readFileSync(path.join(EXTENSION_DIR, "dream.md"), "utf-8").replace(/\{\{(\w+)\}\}/g, (match, key) => values[key] ?? match);
 }
 
-export function dreamToolCall(event: { toolName: string; input: any }, ctx: { cwd: string }): { block: true; reason: string } | undefined {
+export function dreamToolCall(event: ToolCallEvent, ctx: ExtensionContext): ToolCallEventResult | undefined {
 	if (!process.env[DREAM_ENV]) return undefined;
-	if (event.toolName === "tape" && event.input?.action === "compact") {
+	if (event.toolName === "tape" && (event.input as { action?: unknown } | undefined)?.action === "compact") {
 		return { block: true, reason: "A dream run cannot compact the context." };
 	}
 	if (!["read", "write", "edit", "tape"].includes(event.toolName)) {
@@ -549,18 +552,18 @@ export function dreamToolCall(event: { toolName: string; input: any }, ctx: { cw
 	return undefined;
 }
 
-export function dreamAgentEnd(messages: any[]): void {
+export function dreamAgentEnd(event: AgentEndEvent): void {
 	if (!activeRun) return;
-	const last = [...messages].reverse().find((message) => message?.role === "assistant");
+	const last = [...event.messages].reverse().find((message) => message?.role === "assistant");
 	// A retry ends with another agent_end, so only the last attempt counts.
-	activeRun.error = !last ? "the dream run ended without an assistant reply" : last?.stopReason === "error" || last?.stopReason === "aborted"
+	activeRun.error = !last ? "the dream run ended without an assistant reply" : last.stopReason === "error" || last.stopReason === "aborted"
 		? last.errorMessage || `model run ${last.stopReason}`
 		: undefined;
-	activeRun.report = (last?.content ?? []).filter((part: any) => part?.type === "text").map((part: any) => part.text).join("\n");
+	activeRun.report = (last?.content ?? []).filter((part) => part?.type === "text").map((part) => part.text).join("\n");
 }
 
-export function dreamAgentSettled(aborted: boolean): void {
-	if (activeRun && !aborted) activeRun.settled = true;
+export function dreamAgentSettled(event: AgentSettledEvent): void {
+	if (activeRun && !event.aborted) activeRun.settled = true;
 }
 
 export function dreamSessionShutdown(): void {

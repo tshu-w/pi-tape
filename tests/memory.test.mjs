@@ -5,7 +5,7 @@ import test from "node:test";
 import { createJiti } from "jiti";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { collapseSystemMessages } from "@earendil-works/pi-ai/utils/transcript";
-import { makeAgentDir, textMessage } from "./harness.mjs";
+import { loadTapeModule, makeAgentDir, textMessage } from "./harness.mjs";
 
 const agentDir = makeAgentDir();
 const index = path.join(agentDir, "tape", "memory", "MEMORY.md");
@@ -80,7 +80,68 @@ test("each request sees index changes at the tail while its entire cached prefix
 	const next = f.request();
 	assert.deepEqual(next.slice(0, updated.length), updated);
 	assert.equal(next.at(-1).role, "assistant");
-	assert.deepEqual(f.memory.context(next, f.ctx), next, "request reconstruction is idempotent");
+	assert.deepEqual(f.request(), next, "request reconstruction is repeatable");
+});
+
+test("compaction reusing a context snapshot preserves transient prefix order and draft order", async () => {
+	setIndex("- initial\n");
+	const manager = SessionManager.inMemory("/work");
+	const tools = {};
+	const handlers = {};
+	(await loadTapeModule()).default({
+		registerTool: (tool) => { tools[tool.name] = tool; },
+		on: (event, handler) => { handlers[event] = handler; },
+		getThinkingLevel: () => "off",
+		getSettings: () => ({ compaction: { keepRecentTokens: 1 }, retry: { enabled: false } }),
+		registerEntryRenderer() {},
+		appendEntry: (type, data) => manager.appendCustomEntry(type, data),
+	});
+	let captured;
+	const ctx = {
+		cwd: "/work", sessionManager: manager, hasUI: false, mode: "print",
+		model: { compat: { supportsMidConvoSystemMessages: true } },
+		getContextUsage: () => ({ tokens: 1000 }),
+		ui: { notify() {} },
+		modelRegistry: { streamSimple(_model, context) { captured = context; return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "Summary" }] }) }; } },
+	};
+	const startEvent = { systemPromptOptions: { sections: {} } };
+	handlers.before_agent_start(startEvent, ctx);
+	manager.appendMessage({ role: "system", content: "SYS", sections: { memory: startEvent.systemPromptOptions.sections.memory }, timestamp: 1 });
+	manager.appendMessage(textMessage("user", "task", 2));
+	setIndex("- updated\n");
+	const transient = textMessage("user", "transient-note", 2);
+	await handlers.context_with_system({ messages: [...manager.buildSessionProjection().messages, transient] }, ctx);
+	const kept = manager.appendMessage(textMessage("assistant", "done", 3));
+	await handlers.session_before_compact({ reason: "manual", branchEntries: manager.getBranch(), preparation: { settings: { keepRecentTokens: 1, reserveTokens: 0, enabled: true }, tokensBefore: 1000, fileOps: {}, firstKeptEntryId: kept } }, ctx);
+	const order = captured.messages.map((message) => JSON.stringify(message));
+	const transientIndex = order.findIndex((text) => text.includes("transient-note"));
+	const updateIndices = order.flatMap((text, i) => text.includes("- updated") ? [i] : []);
+	const doneIndex = order.findIndex((text) => text.includes("done"));
+	assert.deepEqual(updateIndices, [transientIndex + 1]);
+	assert.ok(transientIndex > 0 && doneIndex === transientIndex + 2);
+
+	setIndex("- retry-update\n");
+	const compactEvent = { reason: "manual", branchEntries: manager.getBranch(), preparation: { settings: { keepRecentTokens: 1, reserveTokens: 0, enabled: true }, tokensBefore: 1000, fileOps: {}, firstKeptEntryId: kept } };
+	await handlers.session_before_compact(compactEvent, ctx);
+	handlers.session_compact_failed();
+	await handlers.session_before_compact({ ...compactEvent, branchEntries: manager.getBranch() }, ctx);
+	const retryMatches = captured.messages.filter((message) => JSON.stringify(message).includes("- retry-update"));
+	assert.equal(retryMatches.length, 1);
+
+	setIndex("- turn-end-update\n");
+	const preview = SessionManager.inMemory("/work", undefined, [manager.getHeader(), ...manager.getBranch()]);
+	preview.appendCustomMessageEntry("draft-note", "uncommitted-draft", true);
+	const draftProjection = preview.buildSessionProjection();
+	await tools.tape.execute("compact", { action: "compact" }, undefined, undefined, ctx);
+	await handlers.turn_end({
+		outcome: "completed",
+		entries: [{ type: "custom_message", customType: "draft-note", content: "uncommitted-draft", display: true }],
+		context: { contextEntries: draftProjection.entries, contextMessages: draftProjection.messages },
+	}, ctx);
+	const turnEndOrder = captured.messages.map((message) => JSON.stringify(message));
+	const turnEndUpdateIndex = turnEndOrder.findIndex((text) => text.includes("- turn-end-update"));
+	const draftIndex = turnEndOrder.findIndex((text) => text.includes("uncommitted-draft"));
+	assert.ok(turnEndUpdateIndex > doneIndex && turnEndUpdateIndex < draftIndex);
 });
 
 test("models without mid-conversation system support keep memory updates out of the collapsed head", () => {

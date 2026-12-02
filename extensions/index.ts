@@ -1,7 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { buildSessionProjection, getAgentDir, keyText, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	buildSessionProjection, getAgentDir, keyText,
+	type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext, type SessionEntry, type SessionProjection,
+} from "@earendil-works/pi-coding-agent";
 import { getKeybindings, matchesKey, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { renderToolCall } from "./render-call.js";
@@ -36,7 +39,8 @@ function compactSetting(): { compactAt?: number; warning?: string } {
 export default function (pi: ExtensionAPI) {
 	const memory = createMemory(pi);
 	let requested = false;
-	let requestSnapshot: { messages: any[]; entryIds: Set<string> } | undefined;
+	type RequestSnapshot = { messages: ContextWithSystemEvent["messages"]; entryIds: Set<string> };
+	let requestSnapshot: RequestSnapshot | undefined;
 	type Fallback = { sessionId: string; leafId: string | null; revision: number; signal: AbortSignal };
 	let revision = 0;
 	let pendingFallback: Fallback | undefined;
@@ -48,17 +52,40 @@ export default function (pi: ExtensionAPI) {
 		const index = branch.findIndex(entry => entry.id === fallback.leafId);
 		return index >= 0 && !branch.slice(index + 1).some(entry => entry.type === "compaction");
 	};
-	const projectedMessages = (ctx: ExtensionContext, projection = buildSessionProjection(ctx.sessionManager.getBranch()), edited = false) => {
+	const canReuseSnapshot = (
+		snapshot: RequestSnapshot | undefined,
+		branch: SessionEntry[],
+		projection: SessionProjection,
+		edited: boolean,
+	): snapshot is RequestSnapshot => {
+		if (!snapshot || edited) return false;
+		if (branch.some(entry => !snapshot.entryIds.has(entry.id) && (entry.type === "context_edit" || entry.type === "compaction"))) return false;
+		return projection.entries.some(entry => snapshot.entryIds.has(entry.sourceEntry.id));
+	};
+	const projectContext = (
+		ctx: ExtensionContext,
+		source?: { messages: ContextWithSystemEvent["messages"] } | { projection: SessionProjection; edited?: boolean },
+	) => {
 		const branch = ctx.sessionManager.getBranch();
-		const messages = memory.context(legacyContext(projection.messages, branch, projection), ctx);
-		if (!requestSnapshot || edited) return messages;
-		const prefix = projection.entries.filter(entry => requestSnapshot!.entryIds.has(entry.sourceEntry.id));
-		// Context edits intentionally replace earlier input, so the new projection wins.
-		const newEntries = branch.filter(entry => !requestSnapshot!.entryIds.has(entry.id));
-		if (newEntries.some(entry => entry.type === "context_edit" || entry.type === "compaction")) return messages;
-		if (!prefix.length) return messages;
-		const suffix = projection.entries.filter(entry => !requestSnapshot!.entryIds.has(entry.sourceEntry.id)).flatMap(entry => entry.messages);
-		return memory.context([...requestSnapshot.messages, ...suffix], ctx);
+		if (source && "messages" in source) {
+			const messages = memory.context(legacyContext(source.messages, branch), ctx);
+			requestSnapshot = { messages: structuredClone(messages), entryIds: new Set(ctx.sessionManager.getBranch().map(entry => entry.id)) };
+			return messages;
+		}
+		const projection = source?.projection ?? buildSessionProjection(branch);
+		const branchIds = new Set(branch.map(entry => entry.id));
+		const draftIndex = projection.entries.findIndex(entry => !branchIds.has(entry.sourceEntry.id));
+		const committedEntries = draftIndex >= 0 ? projection.entries.slice(0, draftIndex) : projection.entries;
+		const draftMessages = draftIndex >= 0 ? projection.entries.slice(draftIndex).flatMap(entry => entry.messages) : [];
+		const snapshot = requestSnapshot;
+		if (canReuseSnapshot(snapshot, branch, projection, source?.edited ?? false)) {
+			const suffixEntries = committedEntries.filter(entry => !snapshot.entryIds.has(entry.sourceEntry.id));
+			return [...memory.replaySuffix(snapshot.messages, suffixEntries, ctx), ...draftMessages];
+		}
+		const committedProjection = draftIndex >= 0
+			? { ...projection, entries: committedEntries, messages: committedEntries.flatMap(entry => entry.messages) }
+			: projection;
+		return [...memory.context(legacyContext(committedProjection.messages, branch, committedProjection), ctx), ...draftMessages];
 	};
 	const cutFor = (ctx: ExtensionContext, projection = buildSessionProjection(ctx.sessionManager.getBranch())) => keptEntryId(
 		projection.entries, legacyVisibleEntryIds(ctx.sessionManager.getBranch(), projection), nativeSettings(pi).getCompactionSettings(ctx.model).keepRecentTokens,
@@ -141,11 +168,10 @@ export default function (pi: ExtensionAPI) {
 		const dream = dreamPromptSection();
 		if (dream) event.systemPromptOptions.sections.dream = dream;
 	});
-	pi.on("tool_call", (event, ctx) => dreamToolCall(event, ctx));
-	pi.on("tool_result", (event, ctx) => memory.toolResult(event, ctx));
+	pi.on("tool_call", dreamToolCall);
+	pi.on("tool_result", memory.toolResult);
 	pi.on("context_with_system", (event, ctx) => {
-		const messages = memory.context(legacyContext(event.messages, ctx.sessionManager.getBranch()), ctx);
-		requestSnapshot = { messages: structuredClone(messages), entryIds: new Set(ctx.sessionManager.getBranch().map(entry => entry.id)) };
+		const messages = projectContext(ctx, { messages: event.messages });
 		return messages === event.messages ? undefined : { messages };
 	});
 
@@ -176,7 +202,7 @@ export default function (pi: ExtensionAPI) {
 		}) : undefined;
 		if (ctx.hasUI) ctx.ui.setWorkingMessage(`Compacting context... (${keybindings?.getKeys("app.interrupt").join("/") || "esc"} to cancel)`);
 		try {
-			const result = await summarize(pi, ctx, projectedMessages(ctx, projection, event.entries.some(entry => entry.type === "context_edit")), signal);
+			const result = await summarize(pi, ctx, projectContext(ctx, { projection, edited: event.entries.some(entry => entry.type === "context_edit") }), signal);
 			requestSnapshot = undefined;
 			return { entries: [...event.entries, { type: "compaction" as const, ...result, firstKeptEntryId }] };
 		} catch (error) {
@@ -198,7 +224,7 @@ export default function (pi: ExtensionAPI) {
 		if (legacy) Object.assign(event.preparation, legacy);
 		if (event.reason === "overflow" || yieldToCore) return;
 		try {
-			const result = await summarize(pi, ctx, projectedMessages(ctx), event.signal, event.customInstructions);
+			const result = await summarize(pi, ctx, projectContext(ctx), event.signal, event.customInstructions);
 			return { compaction: { ...result, firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore } };
 		} catch (error) {
 			if (event.signal?.aborted || (error instanceof Error && error.name === "AbortError")) return { cancel: true };
@@ -257,8 +283,8 @@ export default function (pi: ExtensionAPI) {
 				});
 			}
 		}
-		dreamAgentSettled(event.aborted); showNotice(); startDream();
+		dreamAgentSettled(event); showNotice(); startDream();
 	});
-	pi.on("agent_end", event => dreamAgentEnd(event.messages));
+	pi.on("agent_end", dreamAgentEnd);
 	pi.on("session_shutdown", () => { clearFallback(); noticeCtx = undefined; dreamSessionShutdown(); });
 }

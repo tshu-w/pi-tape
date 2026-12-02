@@ -1,7 +1,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { buildSessionProjection, getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	buildSessionProjection, getAgentDir,
+	type BeforeAgentStartEvent, type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext,
+	type SessionEntry, type SessionProjection, type ToolResultEvent, type ToolResultEventResult,
+} from "@earendil-works/pi-coding-agent";
 
 const ENTRY_TYPE = "tape-memory";
 const MAX_LINES = 100;
@@ -50,11 +54,11 @@ function readIndex(): { section: string; lines: number; bytes: number } {
 	};
 }
 
-function snapshot(entry: any): Snapshot | undefined {
-	return entry.type === "custom" && entry.customType === ENTRY_TYPE ? entry.data : undefined;
+function snapshot(entry: SessionEntry): Snapshot | undefined {
+	return entry.type === "custom" && entry.customType === ENTRY_TYPE ? entry.data as Snapshot : undefined;
 }
 
-function patch(data: Snapshot): any {
+function patch(data: Snapshot): ContextWithSystemEvent["messages"][number] {
 	return data.role === "user"
 		? { role: "user", content: data.section, timestamp: data.timestamp }
 		: { role: "system", content: "", sections: { memory: data.section }, timestamp: data.timestamp };
@@ -62,39 +66,67 @@ function patch(data: Snapshot): any {
 
 /** Persist placement, not model messages: replay updates at their original branch positions. */
 export function createMemory(pi: ExtensionAPI) {
-	function state(ctx: any) {
-		const branch = ctx.sessionManager.getBranch() as any[];
+	function state(ctx: ExtensionContext) {
+		const branch = ctx.sessionManager.getBranch();
 		const boundary = branch.findLast((entry) => entry.type === "compaction")?.id ?? null;
 		const snapshots = branch.map(snapshot).filter((data): data is Snapshot => !!data && data.boundary === boundary);
 		let base = snapshots.find((data) => data.kind === "base");
 		if (!base) {
 			// A compaction starts a new stable prefix. Before it, preserve the persisted head on reload.
 			const initial = boundary === null
-				? branch.find((entry) => entry.type === "message" && entry.message?.role === "system" && entry.message.sections?.memory)?.message.sections.memory
+				? branch.find((entry) => entry.type === "message" && entry.message.role === "system" && entry.message.sections?.memory)
 				: undefined;
-			base = { boundary, kind: "base", section: initial ?? readIndex().section, timestamp: Date.now() };
+			const initialSection = initial?.type === "message" && initial.message.role === "system" ? initial.message.sections?.memory : undefined;
+			base = { boundary, kind: "base", section: initialSection ?? readIndex().section, timestamp: Date.now() };
 			pi.appendEntry(ENTRY_TYPE, base);
 		}
 		return { branch, boundary, base, snapshots };
 	}
 
+	function appendUpdate(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext): ContextWithSystemEvent["messages"] {
+		if (messages.length === 0) return messages;
+		const { boundary, base, snapshots } = state(ctx);
+		const current = readIndex().section;
+		const latest = snapshots.filter((data) => data.kind === "update").at(-1) ?? base;
+		if (current === latest.section) return messages;
+		const supportsSystem = (ctx.model?.compat as { supportsMidConvoSystemMessages?: boolean } | undefined)?.supportsMidConvoSystemMessages === true;
+		const update: Snapshot = {
+			boundary, kind: "update", section: current,
+			role: supportsSystem ? "system" : "user",
+			timestamp: Math.max(Date.now(), latest.timestamp + 1),
+		};
+		pi.appendEntry(ENTRY_TYPE, update);
+		return [...messages, patch(update)];
+	}
+
 	return {
-		beforeAgentStart(event: any, ctx: any): void {
+		beforeAgentStart(event: BeforeAgentStartEvent, ctx: ExtensionContext): void {
 			event.systemPromptOptions.sections.memory = state(ctx).base.section;
 		},
 
-		context(messages: any[], ctx: any): any[] {
+		replaySuffix(
+			prefix: ContextWithSystemEvent["messages"],
+			suffixEntries: SessionProjection["entries"],
+			ctx: ExtensionContext,
+		): ContextWithSystemEvent["messages"] {
+			const { boundary } = state(ctx);
+			const result = prefix.slice();
+			for (const projected of suffixEntries) {
+				const data = snapshot(projected.sourceEntry);
+				if (data && data.boundary === boundary && data.kind === "update") result.push(patch(data));
+				result.push(...projected.messages);
+			}
+			return appendUpdate(result, ctx);
+		},
+
+		context(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext): ContextWithSystemEvent["messages"] {
 			if (messages.length === 0) return messages;
-			const { branch, boundary, base, snapshots } = state(ctx);
-			const updates = snapshots.filter((data) => data.kind === "update");
-			const encoded = new Set(updates.map((data) => JSON.stringify(patch(data))));
-			// Also accept an already transformed request, as compaction reconstructs it twice.
-			const raw = messages.filter((message, index) => index === 0 || !encoded.has(JSON.stringify(message)));
-			const result = raw.slice();
+			const { branch, boundary, base } = state(ctx);
+			const result = messages.slice();
 			if (result[0]?.role === "system") {
 				result[0] = { ...result[0], sections: { ...result[0].sections, memory: base.section } };
 			}
-			const insertions: Array<{ at: number; message: any }> = [];
+			const insertions: Array<{ at: number; message: ContextWithSystemEvent["messages"][number] }> = [];
 			let cursor = 1;
 			for (const projected of buildSessionProjection(branch).entries) {
 				const data = snapshot(projected.sourceEntry);
@@ -103,27 +135,16 @@ export function createMemory(pi: ExtensionAPI) {
 				}
 				for (const message of projected.messages) {
 					const encoded = JSON.stringify(message);
-					const found = raw.findIndex((candidate, index) => index >= cursor && JSON.stringify(candidate) === encoded);
+					const found = messages.findIndex((candidate, index) => index >= cursor && JSON.stringify(candidate) === encoded);
 					if (found >= 0) cursor = found + 1;
 				}
 			}
 			for (const insertion of insertions.reverse()) result.splice(insertion.at, 0, insertion.message);
-			const current = readIndex().section;
-			const latest = updates.at(-1) ?? base;
-			if (current !== latest.section) {
-				const update: Snapshot = {
-					boundary, kind: "update", section: current,
-					role: ctx.model?.compat?.supportsMidConvoSystemMessages === true ? "system" : "user",
-					timestamp: Math.max(Date.now(), latest.timestamp + 1),
-				};
-				pi.appendEntry(ENTRY_TYPE, update);
-				result.push(patch(update));
-			}
-			return result;
+			return appendUpdate(result, ctx);
 		},
 
-		toolResult(event: any, ctx: any): { content: any[] } | undefined {
-			if (event.isError || !["write", "edit"].includes(event.toolName) || typeof event.input?.path !== "string") return;
+		toolResult(event: ToolResultEvent, ctx: ExtensionContext): ToolResultEventResult | undefined {
+			if (event.isError || (event.toolName !== "write" && event.toolName !== "edit") || typeof event.input?.path !== "string") return;
 			const requested = path.resolve(ctx.cwd, event.input.path.replace(/^~(?=$|\/)/, os.homedir()));
 			let target: string;
 			try { target = fs.realpathSync(requested); } catch { return; }
