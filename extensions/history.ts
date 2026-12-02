@@ -2,16 +2,20 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { getAgentDir, truncateHead, formatSize, type ExtensionContext, type SessionProjection } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { getAgentDir, truncateHead, formatSize, type ExtensionContext, type SessionProjection, type TruncationResult } from "@earendil-works/pi-coding-agent";
+import { Type, type Static } from "typebox";
 
 const KINDS = ["message", "tool_result", "tool_call", "compaction", "branch_summary", "custom"] as const;
+const SCOPES = ["branch", "session", "cwd", "all"] as const;
+export function stringEnum<const T extends readonly string[]>(values: T, options?: { description?: string }) {
+	return Type.Unsafe<T[number]>(StringEnum(values, options));
+}
 export const historyParameterProperties = {
 	query: Type.Optional(Type.String({ description: "Case-insensitive substring query for search; spaces mean AND, | means OR. Optional when kinds, start, or end is set." })),
-	kinds: Type.Optional(Type.Array(StringEnum([...KINDS]), { description: "Entry kinds for search: message, tool_result, tool_call, compaction, branch_summary, or custom (default: message, tool_call, and tool_result)." })),
+	kinds: Type.Optional(Type.Array(stringEnum(KINDS), { description: "Entry kinds for search: message, tool_result, tool_call, compaction, branch_summary, or custom (default: message, tool_call, and tool_result)." })),
 	start: Type.Optional(Type.String({ description: "Inclusive start time for search: ISO timestamp or YYYY-MM-DD." })),
 	end: Type.Optional(Type.String({ description: "Inclusive end time for search: ISO timestamp or YYYY-MM-DD." })),
-	scope: Type.Optional(StringEnum(["branch", "session", "cwd", "all"], { description: "Scope for search (default: session). branch uses the current branch; session uses the current Session; cwd uses Sessions in the current working directory; all uses all Sessions." })),
+	scope: Type.Optional(stringEnum(SCOPES, { description: "Scope for search (default: session). branch uses the current branch; session uses the current Session; cwd uses Sessions in the current working directory; all uses all Sessions." })),
 	entryId: Type.Optional(Type.String({ description: "Entry ID for view." })),
 	sessionFile: Type.Optional(Type.String({ description: "Session file of the entry for view (default: the current Session)." })),
 	around: Type.Optional(Type.Integer({ minimum: 0, maximum: 20, description: "Entries to list on each side of the entry for view (default: 0, max: 20)." })),
@@ -19,20 +23,13 @@ export const historyParameterProperties = {
 	offset: Type.Optional(Type.Integer({ minimum: 0, description: "Number of search results to skip (default: 0), or the line to start from for view (1-indexed, default: 1)." })),
 };
 
+const historySchema = Type.Object({
+	action: stringEnum(["search", "view"] as const),
+	...historyParameterProperties,
+});
+
 type Kind = typeof KINDS[number];
-export interface HistoryParams {
-	action: string;
-	query?: string;
-	kinds?: Kind[];
-	start?: string;
-	end?: string;
-	scope?: "branch" | "session" | "cwd" | "all";
-	entryId?: string;
-	sessionFile?: string;
-	around?: number;
-	limit?: number;
-	offset?: number;
-}
+export type HistoryParams = Static<typeof historySchema>;
 export interface HistoryExclusions { entryIds: Set<string>; entries: SessionProjection["entries"] }
 interface Item {
 	entryId: string;
@@ -43,6 +40,12 @@ interface Item {
 	text: string;
 	sessionFile?: string;
 }
+export type ItemMetadata = Omit<Item, "text">;
+export type TapeToolDetails =
+	| { results: ItemMetadata[]; total: number; offset: number; limit: number }
+	| { entryId: string; sessionFile?: string; around: number; results: ItemMetadata[]; total: number; shown: number }
+	| { entryId: string; sessionFile?: string; offset: number; limit: number | null; totalLines: number; shownLines: number; truncation?: TruncationResult; fullOutputPath?: string }
+	| Record<string, never>;
 function aborted(signal?: AbortSignal) {
 	if (signal?.aborted) throw new Error("Operation aborted");
 }
@@ -143,7 +146,7 @@ function time(value: string | undefined, name: string): number | undefined {
 	if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value) || !Number.isFinite(parsed) || !Number.isFinite(date) || new Date(date).toISOString().slice(0, 10) !== value.slice(0, 10)) throw new Error(`\`${name}\` is not a valid timestamp. Use an ISO timestamp or YYYY-MM-DD.`);
 	return name === "end" && value.length === 10 ? parsed + 86400000 - 1 : parsed;
 }
-function result(text: string, details: any) { return { content: [{ type: "text" as const, text }], details }; }
+function result(text: string, details: TapeToolDetails) { return { content: [{ type: "text" as const, text }], details }; }
 function integer(value: number | undefined, name: string, minimum: number, fallback: number): number {
 	if (value === undefined) return fallback;
 	if (!Number.isInteger(value) || value < minimum) throw new Error(`\`${name}\` must be an integer of at least ${minimum}.`);
@@ -220,7 +223,7 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 		const kinds = params.kinds ?? ["message", "tool_call", "tool_result"];
 		if (!kinds.length || kinds.some(kind => !KINDS.includes(kind))) throw new Error("`kinds` must contain supported entry kinds.");
 		const scope = params.scope ?? "session";
-		if (!["branch", "session", "cwd", "all"].includes(scope)) throw new Error("`scope` must be branch, session, cwd, or all.");
+		if (!SCOPES.includes(scope)) throw new Error("`scope` must be branch, session, cwd, or all.");
 		const offset = integer(params.offset, "offset", 0, 0);
 		const limit = integer(params.limit, "limit", 1, 10);
 		const recordKey = (item: Item) => JSON.stringify([item.kind, item.toolName, item.text]);

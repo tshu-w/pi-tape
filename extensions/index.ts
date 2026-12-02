@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection, getAgentDir, keyText,
 	type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext, type SessionEntry, type SessionProjection,
@@ -8,7 +7,7 @@ import {
 import { getKeybindings, matchesKey, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { renderToolCall } from "./render-call.js";
-import { executeHistory, historyParameterProperties, type HistoryParams } from "./history.js";
+import { executeHistory, historyParameterProperties, stringEnum, type TapeToolDetails } from "./history.js";
 import { legacyContext, legacyVisibleEntryIds, prepareProjectedAnchorCompaction } from "./legacy.js";
 import { keptEntryId, nativeSettings, summarize } from "./compaction.js";
 import { createMemory } from "./memory.js";
@@ -91,7 +90,12 @@ export default function (pi: ExtensionAPI) {
 		projection.entries, legacyVisibleEntryIds(ctx.sessionManager.getBranch(), projection), nativeSettings(pi).getCompactionSettings(ctx.model).keepRecentTokens,
 	);
 
-	pi.registerTool({
+	const tapeParameters = Type.Object({
+		action: stringEnum(["compact", "search", "view"] as const, { description: "Action to perform" }),
+		...historyParameterProperties,
+	});
+
+	pi.registerTool<typeof tapeParameters, TapeToolDetails>({
 		name: "tape",
 		label: "Tape",
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
@@ -101,30 +105,27 @@ export default function (pi: ExtensionAPI) {
 			"Use tape(action='compact') when a piece of work is finished or its details no longer need to stay in context.",
 			"Use tape(action='search', query=...) to find what the summary leaves out.",
 		],
-		parameters: Type.Object({
-			action: StringEnum(["compact", "search", "view"] as const, { description: "Action to perform" }),
-			...historyParameterProperties,
-		}),
+		parameters: tapeParameters,
 		renderCall(args, theme, context) {
 			return renderToolCall("tape", args, theme, !context.isPartial, context.lastComponent);
 		},
 		renderResult(result, { expanded }, theme, context) {
 			const text = result.content.filter(part => part.type === "text").map(part => part.text).join("\n");
 			if (context.isError) return new Text(theme.fg("error", text), 0, 0);
-			const details = result.details as any;
+			const details = result.details && typeof result.details === "object" ? result.details : undefined;
 			let body = text;
 			let suffix = "";
 			let visible = text;
 			let hidden = "";
 			let collapsed = false;
-			if (Array.isArray(details?.results) && details.results.length) {
+			if (details && "results" in details && Array.isArray(details.results) && details.results.length) {
 				const blocks = text.split("\n\n");
 				body = blocks.slice(0, details.results.length).join("\n\n");
 				suffix = text.slice(body.length);
 				visible = blocks.slice(0, Math.min(5, details.results.length)).join("\n\n");
 				hidden = blocks.slice(5, details.results.length).join("\n\n");
 				collapsed = details.results.length > 5;
-			} else if (typeof details?.shownLines === "number") {
+			} else if (details && "shownLines" in details && typeof details.shownLines === "number") {
 				const lines = text.split("\n");
 				body = lines.slice(0, details.shownLines + 1).join("\n");
 				suffix = text.slice(body.length);
@@ -132,9 +133,10 @@ export default function (pi: ExtensionAPI) {
 				hidden = lines.slice(16, details.shownLines + 1).join("\n");
 				collapsed = details.shownLines > 15;
 			}
+			const truncated = Boolean(details && "truncation" in details && details.truncation?.truncated);
 			const styledSuffix = suffix.split(/(\n\n)/).map(part => {
 				if (!part || /^\n+$/.test(part)) return part;
-				const warning = details?.truncation?.truncated && (part.startsWith("[Showing lines ") || part.trimStart().startsWith("[Line ") || part.startsWith("[Output truncated:"));
+				const warning = truncated && (part.startsWith("[Showing lines ") || part.trimStart().startsWith("[Line ") || part.startsWith("[Output truncated:"));
 				return theme.fg(warning ? "warning" : "dim", part);
 			}).join("");
 			if (expanded || !collapsed) return new Text(theme.fg("toolOutput", body) + styledSuffix, 0, 0);
@@ -152,7 +154,7 @@ export default function (pi: ExtensionAPI) {
 			if (params.action !== "compact") {
 				const branch = ctx.sessionManager.getBranch();
 				const projection = buildSessionProjection(branch);
-				return executeHistory(params as HistoryParams, signal, ctx, { entryIds: legacyVisibleEntryIds(branch, projection), entries: projection.entries });
+				return executeHistory({ ...params, action: params.action }, signal, ctx, { entryIds: legacyVisibleEntryIds(branch, projection), entries: projection.entries });
 			}
 			for (const [name, value] of Object.entries(params)) {
 				if (name !== "action" && value !== undefined) throw new Error(`\`${name}\` is not valid for compact.`);

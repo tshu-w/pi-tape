@@ -17,13 +17,22 @@ const INSTRUCTIONS = [
 	"AGENTS.md takes precedence over memory.",
 ].join("\n");
 
-interface Snapshot {
+type BaseSnapshot = {
 	boundary: string | null;
-	kind: "base" | "update";
-	role?: "system" | "user";
+	kind: "base";
 	section: string;
 	timestamp: number;
-}
+};
+
+type UpdateSnapshot = {
+	boundary: string | null;
+	kind: "update";
+	role: "system" | "user";
+	section: string;
+	timestamp: number;
+};
+
+type Snapshot = BaseSnapshot | UpdateSnapshot;
 
 function indexPath(): string {
 	return path.join(getAgentDir(), "tape", "memory", "MEMORY.md");
@@ -54,11 +63,20 @@ function readIndex(): { section: string; lines: number; bytes: number } {
 	};
 }
 
-function snapshot(entry: SessionEntry): Snapshot | undefined {
-	return entry.type === "custom" && entry.customType === ENTRY_TYPE ? entry.data as Snapshot : undefined;
+function isSnapshot(value: unknown): value is Snapshot {
+	if (!value || typeof value !== "object") return false;
+	const data = value as Record<string, unknown>;
+	if (data.boundary !== null && typeof data.boundary !== "string") return false;
+	if (typeof data.section !== "string" || typeof data.timestamp !== "number") return false;
+	if (data.kind === "base") return true;
+	return data.kind === "update" && (data.role === "system" || data.role === "user");
 }
 
-function patch(data: Snapshot): ContextWithSystemEvent["messages"][number] {
+function snapshot(entry: SessionEntry): Snapshot | undefined {
+	return entry.type === "custom" && entry.customType === ENTRY_TYPE && isSnapshot(entry.data) ? entry.data : undefined;
+}
+
+function patch(data: UpdateSnapshot): ContextWithSystemEvent["messages"][number] {
 	return data.role === "user"
 		? { role: "user", content: data.section, timestamp: data.timestamp }
 		: { role: "system", content: "", sections: { memory: data.section }, timestamp: data.timestamp };

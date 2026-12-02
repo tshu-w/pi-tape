@@ -25,20 +25,37 @@ interface DreamSettings {
 	model?: string;
 }
 
-interface DreamRun {
+interface DreamRunBase {
 	id: string;
 	since: string;
 	startedAt: string;
 	pid?: number;
-	finishedAt?: string;
+}
+
+interface RunningDreamRun extends DreamRunBase {
+	finishedAt?: undefined;
+	noticed?: false;
+}
+
+interface FinishedDreamRun extends DreamRunBase {
+	finishedAt: string;
+	noticed?: false;
 	error?: string;
-	/** Kept until the notice is shown. */
 	files?: DreamFileChange[];
 	suggestions?: string[];
 	indexLinesBefore?: number;
 	indexLinesAfter?: number;
-	noticed?: boolean;
 }
+
+interface NoticedDreamRun extends DreamRunBase {
+	finishedAt: string;
+	noticed: true;
+	error?: string;
+	indexLinesBefore?: number;
+	indexLinesAfter?: number;
+}
+
+type DreamRun = RunningDreamRun | FinishedDreamRun | NoticedDreamRun;
 
 interface DreamState {
 	lastAttempt?: string;
@@ -118,9 +135,51 @@ export function readDreamSettings(): DreamSettings {
 	};
 }
 
+function isDreamFileChange(value: unknown): value is DreamFileChange {
+	if (!value || typeof value !== "object") return false;
+	const file = value as Record<string, unknown>;
+	return typeof file.label === "string" && typeof file.diff === "string" && (file.reason === undefined || typeof file.reason === "string");
+}
+
+function parseDreamRun(value: unknown): DreamRun | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const raw = value as Record<string, unknown>;
+	if (typeof raw.id !== "string" || typeof raw.since !== "string" || typeof raw.startedAt !== "string") return undefined;
+	const base: DreamRunBase = {
+		id: raw.id,
+		since: raw.since,
+		startedAt: raw.startedAt,
+		...(typeof raw.pid === "number" ? { pid: raw.pid } : {}),
+	};
+	if (typeof raw.finishedAt !== "string") return base;
+	const common = {
+		...base,
+		finishedAt: raw.finishedAt,
+		...(typeof raw.error === "string" ? { error: raw.error } : {}),
+		...(typeof raw.indexLinesBefore === "number" ? { indexLinesBefore: raw.indexLinesBefore } : {}),
+		...(typeof raw.indexLinesAfter === "number" ? { indexLinesAfter: raw.indexLinesAfter } : {}),
+	};
+	if (raw.noticed === true) return { ...common, noticed: true };
+	return {
+		...common,
+		...(raw.noticed === false ? { noticed: false } : {}),
+		...(Array.isArray(raw.files) && raw.files.every(isDreamFileChange) ? { files: raw.files } : {}),
+		...(Array.isArray(raw.suggestions) && raw.suggestions.every((line): line is string => typeof line === "string") ? { suggestions: raw.suggestions } : {}),
+	};
+}
+
 function readState(): DreamState {
 	try {
-		return JSON.parse(fs.readFileSync(statePath(), "utf-8")) as DreamState;
+		const raw: unknown = JSON.parse(fs.readFileSync(statePath(), "utf-8"));
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+		const data = raw as Record<string, unknown>;
+		const lastRun = parseDreamRun(data.lastRun);
+		return {
+			...(typeof data.lastAttempt === "string" ? { lastAttempt: data.lastAttempt } : {}),
+			...(typeof data.lastSuccess === "string" ? { lastSuccess: data.lastSuccess } : {}),
+			...(typeof data.firstSince === "string" ? { firstSince: data.firstSince } : {}),
+			...(lastRun ? { lastRun } : {}),
+		};
 	} catch {
 		return {};
 	}
@@ -133,10 +192,10 @@ function writeState(state: DreamState): void {
 	fs.renameSync(tmp, statePath());
 }
 
-function updateRun(id: string, patch: Partial<DreamRun>, extra: Partial<DreamState> = {}): void {
+function updateRun(id: string, update: (run: DreamRun) => DreamRun, extra: Partial<DreamState> = {}): void {
 	const state = readState();
 	if (state.lastRun?.id !== id) return;
-	writeState({ ...state, ...extra, lastRun: { ...state.lastRun, ...patch } });
+	writeState({ ...state, ...extra, lastRun: update(state.lastRun) });
 }
 
 function lockIsFresh(now: number): boolean {
@@ -340,7 +399,7 @@ export async function maybeStartDream(mode: string, now = Date.now(), onExit?: (
 	writeState({ ...readState(), lastAttempt: startedAt, lastRun: { id, since, startedAt } });
 
 	const fail = (error: unknown) => {
-		updateRun(id, { finishedAt: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) });
+		updateRun(id, (run) => ({ id: run.id, since: run.since, startedAt: run.startedAt, pid: run.pid, finishedAt: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) }));
 		releaseLock(id);
 		onExit?.();
 	};
@@ -356,7 +415,7 @@ export async function maybeStartDream(mode: string, now = Date.now(), onExit?: (
 			env: { ...process.env, [DREAM_ENV]: "1" },
 		});
 		fs.closeSync(out);
-		if (child.pid) updateRun(id, { pid: child.pid });
+		if (child.pid) updateRun(id, (run) => ({ ...run, pid: child.pid }));
 		child.on("error", fail);
 		child.on("exit", () => onExit?.());
 		child.unref();
@@ -407,11 +466,11 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 	if (!run || run.noticed) return;
 	if (!run.finishedAt && (run.pid ? processAlive(run.pid) : lockIsFresh(now))) return;
 
-	const files = run.files ?? [];
+	const files = run.finishedAt ? (run.files ?? []) : [];
 	const notice: DreamNotice = {
-		summary: summarize(files, run.indexLinesBefore ?? 0, run.indexLinesAfter ?? 0),
+		summary: summarize(files, run.finishedAt ? (run.indexLinesBefore ?? 0) : 0, run.finishedAt ? (run.indexLinesAfter ?? 0) : 0),
 		files: files.map(({ label, reason, diff }) => ({ label, reason, diff })),
-		suggestions: run.suggestions, report: reportPath(run.id),
+		suggestions: run.finishedAt ? run.suggestions : undefined, report: reportPath(run.id),
 	};
 	if (!run.finishedAt) {
 		notice.error = reportTail(run.id) ?? "the dream process exited without a result";
@@ -420,7 +479,16 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 		notice.error = run.error;
 	}
 	pi.appendEntry(ENTRY_TYPE, notice);
-	updateRun(run.id, { noticed: true, files: undefined, suggestions: undefined, finishedAt: run.finishedAt ?? new Date(now).toISOString(), error: notice.error });
+	updateRun(run.id, (current) => ({
+		id: current.id,
+		since: current.since,
+		startedAt: current.startedAt,
+		pid: current.pid,
+		noticed: true,
+		finishedAt: current.finishedAt ?? new Date(now).toISOString(),
+		error: notice.error,
+		...(current.finishedAt ? { indexLinesBefore: current.indexLinesBefore, indexLinesAfter: current.indexLinesAfter } : {}),
+	}));
 }
 
 export function registerDreamRenderer(pi: ExtensionAPI): void {
@@ -589,8 +657,20 @@ export function dreamSessionShutdown(): void {
 	}
 	fs.rmSync(run.inputDir, { recursive: true, force: true });
 	const finishedAt = new Date().toISOString();
-	updateRun(run.id, { finishedAt, error: run.error, files, suggestions: suggestionsFor(run.report ?? ""),
-		indexLinesBefore: run.indexLinesBefore, indexLinesAfter: lineCount(readOptional(path.join(memoryDir(), "MEMORY.md"))) },
-		run.error ? {} : { lastSuccess: run.startedAt });
+	updateRun(run.id, (current) => {
+		const common = {
+			id: current.id,
+			since: current.since,
+			startedAt: current.startedAt,
+			pid: current.pid,
+			finishedAt,
+			error: run.error,
+			indexLinesBefore: run.indexLinesBefore,
+			indexLinesAfter: lineCount(readOptional(path.join(memoryDir(), "MEMORY.md"))),
+		};
+		return current.noticed
+			? { ...common, noticed: true }
+			: { ...common, files, suggestions: suggestionsFor(run.report ?? "") };
+	}, run.error ? {} : { lastSuccess: run.startedAt });
 	releaseLock(run.id);
 }

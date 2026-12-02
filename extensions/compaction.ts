@@ -1,5 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { convertToLlm, findCutPoint, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	convertToLlm, findCutPoint, SettingsManager,
+	type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext, type SessionEntry, type SessionProjection,
+} from "@earendil-works/pi-coding-agent";
 import { retryDelayMs } from "@earendil-works/pi-ai";
 
 export const SUMMARY_TASK = `# Context compaction
@@ -14,10 +17,10 @@ export function nativeSettings(pi: ExtensionAPI) {
 	return SettingsManager.inMemory(pi.getSettings());
 }
 
-export function keptEntryId(projected: Array<{ sourceEntry: any; messages: any[] }>, visible: Set<string>, keepRecentTokens: number): string | undefined {
-	const entries = projected.flatMap(({ sourceEntry, messages }) => {
+export function keptEntryId(projected: SessionProjection["entries"], visible: Set<string>, keepRecentTokens: number): string | undefined {
+	const entries: SessionEntry[] = projected.flatMap(({ sourceEntry, messages }) => {
 		if (!visible.has(sourceEntry.id) || sourceEntry.type === "compaction") return [];
-		return messages.filter(message => message.role !== "system").map(message => ({ ...sourceEntry, type: "message", message }));
+		return messages.filter(message => message.role !== "system").map(message => ({ ...sourceEntry, type: "message" as const, message }));
 	});
 	if (!entries.length) return undefined;
 	const cut = findCutPoint(entries, 0, entries.length, keepRecentTokens);
@@ -25,7 +28,7 @@ export function keptEntryId(projected: Array<{ sourceEntry: any; messages: any[]
 	return entries[cut.firstKeptEntryIndex]?.id;
 }
 
-export async function summarize(pi: ExtensionAPI, ctx: ExtensionContext, messages: any[], signal?: AbortSignal, instructions?: string) {
+export async function summarize(pi: ExtensionAPI, ctx: ExtensionContext, messages: ContextWithSystemEvent["messages"], signal?: AbortSignal, instructions?: string) {
 	if (!ctx.model) throw new Error("No model selected.");
 	const task = SUMMARY_TASK + (instructions ? `\n\nAdditional focus: ${instructions}` : "");
 	const timestamp = Date.now();
