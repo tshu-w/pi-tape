@@ -559,15 +559,14 @@ export function dreamAgentEnd(messages: any[]): void {
 	activeRun.report = (last?.content ?? []).filter((part: any) => part?.type === "text").map((part: any) => part.text).join("\n");
 }
 
-export function dreamAgentSettled(): void {
-	if (activeRun) activeRun.settled = true;
+export function dreamAgentSettled(aborted: boolean): void {
+	if (activeRun && !aborted) activeRun.settled = true;
 }
 
 export function dreamSessionShutdown(): void {
 	if (!activeRun) return;
 	const run = activeRun;
 	activeRun = null;
-	// A shutdown before the run settled, e.g. on SIGTERM, interrupted it.
 	if (!run.settled) run.error = "the dream run was interrupted";
 	const files: DreamFileChange[] = [];
 	for (const [target, original] of run.originals) {

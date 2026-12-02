@@ -79,8 +79,7 @@ export default function (pi: ExtensionAPI) {
 			...historyParameterProperties,
 		}),
 		renderCall(args, theme, context) {
-			const ready = !context.isPartial;
-			return renderToolCall("tape", args, theme, ready, ready && !context.isError, context.lastComponent);
+			return renderToolCall("tape", args, theme, !context.isPartial, context.lastComponent);
 		},
 		renderResult(result, { expanded }, theme, context) {
 			const text = result.content.filter(part => part.type === "text").map(part => part.text).join("\n");
@@ -258,7 +257,7 @@ export default function (pi: ExtensionAPI) {
 				});
 			}
 		}
-		dreamAgentSettled(); showNotice(); startDream();
+		dreamAgentSettled(event.aborted); showNotice(); startDream();
 	});
 	pi.on("agent_end", event => dreamAgentEnd(event.messages));
 	pi.on("session_shutdown", () => { clearFallback(); noticeCtx = undefined; dreamSessionShutdown(); });
