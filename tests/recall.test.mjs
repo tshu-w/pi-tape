@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { createJiti } from "jiti";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { anchorEntry, makeAgentDir, makeCtx, textMessage } from "./harness.mjs";
 const { executeHistory } = await createJiti(import.meta.url).import("../extensions/history.ts");
 
@@ -172,6 +173,23 @@ test("invalid entry timestamps degrade safely without breaking cross-session sea
 	} finally {
 		fs.rmSync(badTimestampFile, { force: true });
 	}
+});
+
+test("opened session outside the default store keeps its sibling sessions searchable and viewable", async () => {
+	const openedDir = path.join(agentDir, "opened");
+	const persist = (text) => {
+		const session = SessionManager.create(cwd, openedDir);
+		session.appendMessage(textMessage("user", text));
+		session.appendMessage({ ...textMessage("assistant", "ok"), stopReason: "stop" });
+		return session.getSessionFile();
+	};
+	const siblingFile = persist("opened sibling marker");
+	const opened = SessionManager.open(persist("opened current marker"));
+	const openedCtx = { cwd, sessionManager: opened };
+	const search = await tools.tape.execute("o1", { action: "search", query: "opened sibling", scope: "cwd" }, undefined, undefined, openedCtx);
+	assert.equal(search.details.results[0]?.sessionFile, fs.realpathSync(siblingFile));
+	const view = await tools.tape.execute("o2", { action: "view", entryId: search.details.results[0].entryId, sessionFile: siblingFile }, undefined, undefined, openedCtx);
+	assert.match(view.content[0].text, /opened sibling marker/);
 });
 
 test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));

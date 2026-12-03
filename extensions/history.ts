@@ -164,14 +164,14 @@ function parsedSession(file: string, signal?: AbortSignal): { cwd?: string; entr
 	}
 	return { cwd, entries };
 }
-function sessionFiles(sessionDir?: string, resolvedSessionFile?: string, signal?: AbortSignal): string[] {
+function sessionFiles(sessionDirs: string[], resolvedSessionFile?: string, signal?: AbortSignal): string[] {
 	const root = path.join(getAgentDir(), "sessions");
 	const dirs: string[] = [];
 	if (fs.existsSync(root)) for (const dir of fs.readdirSync(root, { withFileTypes: true })) {
 		aborted(signal);
 		if (dir.isDirectory()) dirs.push(path.join(root, dir.name));
 	}
-	if (sessionDir) dirs.push(sessionDir);
+	dirs.push(...sessionDirs);
 	const files = new Set<string>();
 	if (resolvedSessionFile) files.add(resolvedSessionFile);
 	for (const dir of dirs) {
@@ -253,7 +253,7 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 	const currentFile = manager.getSessionFile();
 	const resolvedCurrentFile = currentFile ? resolved(currentFile) : undefined;
 	const currentEntries = manager.getEntries();
-	const sessionDir = manager.getSessionDir();
+	const sessionDirs = () => [...new Set([manager.getSessionDir(), currentFile && path.dirname(currentFile)].filter((dir): dir is string => !!dir).map(resolved))];
 	const sameFile = (file?: string) => file === undefined || !!resolvedCurrentFile && resolved(file) === resolvedCurrentFile;
 	if (params.action === "search") {
 		if (params.entryId !== undefined || params.sessionFile !== undefined || params.around !== undefined) throw new Error("`entryId`, `sessionFile`, and `around` are only valid for view.");
@@ -299,7 +299,7 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 			}
 		};
 		if (scope === "session" || scope === "branch") scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
-		else for (const file of sessionFiles(sessionDir, resolvedCurrentFile, signal)) {
+		else for (const file of sessionFiles(sessionDirs(), resolvedCurrentFile, signal)) {
 			aborted(signal);
 			const isCurrent = !!resolvedCurrentFile && file === resolvedCurrentFile;
 			if (!isCurrent && scope === "cwd") {
@@ -337,8 +337,7 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 	let leafId = manager.getLeafId() ?? manager.getBranch().at(-1)?.id;
 	if (!sameFile(params.sessionFile)) {
 		const file = params.sessionFile!;
-		const allowed = [path.join(getAgentDir(), "sessions"), sessionDir].some(dir => {
-			if (!dir) return false;
+		const allowed = [path.join(getAgentDir(), "sessions"), ...sessionDirs()].some(dir => {
 			const relative = path.relative(resolved(dir), resolved(file));
 			return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 		});
