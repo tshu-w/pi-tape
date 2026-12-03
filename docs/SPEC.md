@@ -1,6 +1,6 @@
-# Pi Tape Specification
+# pi-tape specification
 
-Pi Tape manages the model's context and memory: it compacts the context, keeps the history searchable, and gives the agent memory across sessions. The tape is the record of the agent's work: append-only, never rewritten, and stored in Pi session files.
+pi-tape compacts the model's context, keeps history searchable, and stores agent memory across sessions. The tape is an append-only record of the agent's work stored in Pi session files.
 
 References:
 - [tape.systems](https://tape.systems/): history is append-only, derivatives never replace original facts, and context is assembled.
@@ -26,13 +26,18 @@ Each request's context runs from the most stable part to the most recent:
 
 Between compactions, the context only grows at its end.
 
-A compaction happens when the model asks for one (§3), when a turn ends with the context at an explicitly configured `compactAt` tokens or more (§6), when the context passes Pi's own threshold during a turn (§6), on overflow, or on `/compact`.
+A compaction runs on any of these triggers:
+- The model requests one with `tape(action='compact')` (§3).
+- A turn ends with context at or above `compactAt` tokens (§6).
+- The context passes Pi's threshold during a turn (§6).
+- Context overflow occurs.
+- The user runs `/compact`.
 
-Except on overflow, a compaction appends the summarize task to the conversation to reuse the prompt cache, with `disableContinuation: true` so it does not reuse the active continuation. A failed request, or a reply that calls a tool, is retried under Pi's `retry` settings. After those attempts fail, Pi's default compaction gets one attempt, including its own retries. Cancellation and a missing model do not trigger this fallback. On overflow, Pi's native compaction and recovery flow is used directly.
+Except on overflow, compaction appends the summarize task to the conversation to reuse the prompt cache, with `disableContinuation: true` so it does not reuse the active continuation. pi-tape retries a failed request or a reply that calls a tool under Pi's `retry` settings. After those attempts fail, Pi's default compaction gets one attempt, including its own retries. Cancellation and a missing model do not trigger this fallback. On overflow, Pi runs its default compaction and recovery flow directly.
 
-For `/compact` and Pi's threshold trigger, Tape yields within the existing compaction flow. A turn-end failure records one fallback for the current session and branch; Tape does not retry the appended summary while it is pending. A naturally triggered compaction consumes it first. Otherwise, Tape waits until `agent_settled` is uncancelled, idle, and has no pending messages, then requests default compaction once and waits for its completion callback. Queued messages may run before this handoff. Completion, failure, cancellation, session or branch changes, and an intervening compaction clear the pending fallback. Another extension can still cancel or replace the core compaction. A default-compaction failure does not trigger another fallback.
+For `/compact` and Pi's threshold trigger, pi-tape yields within the existing compaction flow. A turn-end failure records one fallback for the current session and branch, and pi-tape does not retry the appended summary while it is pending. A naturally triggered compaction consumes it first. Otherwise, pi-tape waits until `agent_settled` is uncancelled, idle, and has no pending messages, then requests Pi's default compaction once and waits for its completion callback. Queued messages may run before this handoff. Completion, failure, cancellation, session or branch changes, and an intervening compaction clear the pending fallback. Another extension can still cancel or replace Pi's default compaction. A default-compaction failure does not trigger another fallback.
 
-Default compaction can resolve summary-format or input-size failures; authentication, quota, and network failures may persist and incur another request. Pi owns the fallback failure notification. This handoff requires Pi 1.1.0 or later for `agent_settled.aborted`.
+Pi's default compaction can resolve summary-format or input-size failures. Authentication, quota, and network failures may persist and incur another request. Pi owns the fallback failure notification. This handoff requires Pi 1.1.0 or later for `agent_settled.aborted`.
 
 The summarize task is a system message followed by the user message `Write the summary now.`; for models that take no system message mid-conversation, both are one user message:
 
@@ -52,20 +57,20 @@ Instructions given with `/compact`, or by an extension that requests a compactio
 
 ### `tape`
 
-description:
+#### `description`
 
 Compact the context and search history. `compact` replaces the conversation so far with a summary; `search` finds entries by text, kind, or time; `view` displays an entry, or the entries around it.
 
-promptSnippet:
+#### `promptSnippet`
 
 Compact context and search history
 
-promptGuidelines:
+#### `promptGuidelines`
 
 - Use tape(action='compact') when a piece of work is finished or its details no longer need to stay in context.
 - Use tape(action='search', query=...) to find what the summary leaves out.
 
-parameters:
+#### `parameters`
 
 - `action`: Action to perform
 - `query`: Case-insensitive substring query for search; spaces mean AND, | means OR. Optional when kinds, start, or end is set.
@@ -79,15 +84,15 @@ parameters:
 - `limit`: Maximum results for search, or lines to read for view (default: 10 results, all lines).
 - `offset`: Number of search results to skip (default: 0), or the line to start from for view (1-indexed, default: 1).
 
-results:
+#### Results
 
-`compact` returns at once; the compaction happens when the turn ends:
+`compact` returns at once, and the compaction runs when the turn ends:
 
 ```text
 Compacting the context after this turn.
 ```
 
-`search` returns matches newest first. In the current Session, it leaves out the entries that are still in the context:
+`search` returns matches newest first. In the current session, it leaves out entries that are still in context:
 
 ```text
 <entryId>  <label>  YYYY-MM-DD HH:MM
@@ -95,13 +100,15 @@ Compacting the context after this turn.
   sessionFile: ~/<file>
 ```
 
-`<label>` names the entry: `user` or `assistant` for a message, `tool_call <tool>` or `tool_result <tool>` for a tool step, and otherwise its kind. `<preview>` is one line of up to 200 characters, with each run of whitespace, newlines included, shown as one space, taken near the match, or from the start without a query; a cut end shows `…`. `sessionFile` appears for scope `cwd` and `all`. When more remain:
+`<label>` names the entry: `user` or `assistant` for a message, `tool_call <tool>` or `tool_result <tool>` for a tool step, and otherwise its kind. `<preview>` is one line of up to 200 characters, with each run of whitespace (including newlines) collapsed to one space. It is taken near the match, or from the start when there is no query, and shows `…` at a cut end. `sessionFile` appears for scope `cwd` and `all`.
+
+When more results remain, `search` appends:
 
 ```text
 [<N> more results. Use offset=<X> to continue.]
 ```
 
-When nothing matches:
+When nothing matches, `search` returns:
 
 ```text
 No matching entries.
@@ -123,9 +130,9 @@ With `around`, `view` lists the entry and, on each side of it on its branch, use
   <preview>
 ```
 
-Tape's own calls and results are not indexed or listed.
+pi-tape does not index or list its own tool calls and results.
 
-errors:
+#### Errors
 
 ```text
 Nothing to compact.
@@ -148,7 +155,7 @@ A cancelled call fails with Pi's `Operation aborted`. Invalid parameters fail wi
 
 ## 4. Memory
 
-Memory is knowledge the agent gains from past sessions and keeps at hand for future ones, so they need not search the history for it. It lives in `<agent-dir>/tape/memory/`: `MEMORY.md` is the index, loaded into every session as the system prompt's `memory` section; other files in that directory hold details, read when needed. The model maintains it with ordinary file tools. Without `MEMORY.md`, the index is empty.
+Memory is knowledge the agent gains from past sessions and keeps at hand for future ones. pi-tape stores memory in `<agent-dir>/tape/memory/`. `MEMORY.md` is the index loaded into every session as the system prompt's `memory` section, and other files in that directory contain details read when needed. The model maintains these files with ordinary file tools. Without `MEMORY.md`, the index is empty.
 
 The `memory` section:
 
@@ -162,13 +169,13 @@ AGENTS.md takes precedence over memory.
 </memory>
 ```
 
-Only the first 100 lines or 10 KB of `MEMORY.md` are loaded; past that, the index ends with:
+pi-tape loads only the first 100 lines or 10 KB of `MEMORY.md`. Past that cap, the index ends with:
 
 ```text
 [MEMORY.md is cut at 100 lines/10KB; the rest is not loaded. Move details to other files.]
 ```
 
-`MEMORY.md` is read for each request; a change reaches the context as an update at its end, and moves into the system prompt at the next compaction. A write or edit that leaves it at 90% of a limit ends with:
+pi-tape reads `MEMORY.md` for each request. A change reaches context as an update at the end, and moves into the system prompt at the next compaction. A write or edit that leaves `MEMORY.md` at 90% or more of either limit ends with:
 
 ```text
 [MEMORY.md is at <lines>/100 lines, <size>/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]
@@ -176,13 +183,16 @@ Only the first 100 lines or 10 KB of `MEMORY.md` are loaded; past that, the inde
 
 ## 5. Dream
 
-Dream maintains memory in the background. An interactive session checks at its start and whenever it goes idle, at most once an hour; a run starts once `minHours` have passed since the last run started and the user has written `minMessages` messages since the last successful run (§6). The user's messages are those with the user role; inputs from other Agents are custom messages and do not count. It runs as a separate `pi -p`, one at a time, with `model` or Pi's default model; the prompt below is that process's `dream` section.
+Dream maintains memory in the background. An interactive session checks at startup and whenever it goes idle, at most once an hour. A run starts when both conditions hold: `minHours` have passed since the last run started, and the user has written `minMessages` messages since the last successful run (§6). User messages are entries with the `user` role; inputs from other Agents are custom messages and do not count. Dream runs one process at a time via `pi -p`, using `model` or Pi's default model. The prompt below is that process's `dream` section.
 
-It reads the window since the last successful run started, oldest first, each item with its entryId and session file: each session's latest summary in the window, the user's messages in full, and, for the entries after that summary, the assistant's text up to 600 bytes and one line per tool call.
+Dream reads entries recorded since the last successful run started, oldest first, tagging each item with its `entryId` and `sessionFile`. From each session in the window, Dream includes:
+- The latest summary in the window.
+- Every user message in full.
+- After that summary, assistant text up to 600 bytes and one line per tool call.
 
-It edits only the memory directory, backing up each file before its first edit; changes it wants elsewhere go into the report as suggestions. Its final answer is the report. The first interactive session idle after the run shows its notice (§7), so the user can review every change; only a run whose agent finished without error counts as successful.
+Dream edits only the memory directory and backs up each file before its first edit. Changes proposed for other files go into the report as suggestions. Dream's final answer is saved as the report. The first interactive session that goes idle after the run shows the notice (§7). Only a run whose agent finishes without error counts as successful.
 
-Reports and backups of the last 10 runs are kept in `<agent-dir>/tape/dream/`, with a lock that keeps a second run from starting; a lock older than two hours is ignored.
+Dream stores reports and backups for the last 10 runs in `<agent-dir>/tape/dream/`. A lock prevents a second run from starting; Dream ignores locks older than two hours.
 
 ```text
 Memory maintenance, run unattended: no one will answer questions, and your final answer is saved as the report.
@@ -199,7 +209,7 @@ Write the report in the user's language, with these sections:
 
 ## 6. Configuration
 
-Settings live under `"pi-tape"` in the global `settings.json`:
+Settings are under `"pi-tape"` in the global `settings.json`:
 
 ```json
 {
@@ -209,23 +219,23 @@ Settings live under `"pi-tape"` in the global `settings.json`:
 }
 ```
 
-- `compactAt`: optional context tokens at which a compaction happens when a turn ends (§2). A positive integer, with no default. When absent, only Pi's native threshold and overflow triggers, `/compact`, and `tape(action='compact')` trigger compaction.
-- `dream.enabled`: whether dream runs (§5).
-- `dream.minHours`, `dream.minMessages`: when it runs (§5). A positive number and a non-negative integer.
-- `dream.model`: its model as provider/modelId; null uses Pi's default model.
+- `compactAt`: optional context tokens at which a compaction runs when a turn ends (§2). A positive integer, with no default. When absent, the remaining triggers in §2 still apply.
+- `dream.enabled`: whether Dream runs (§5).
+- `dream.minHours`, `dream.minMessages`: when Dream runs (§5). A positive number and a non-negative integer.
+- `dream.model`: Dream's model as `provider/modelId`. `null` uses Pi's default model.
 
 Pi's compaction settings also apply:
 - `compaction.keepRecentTokens`: the latest messages kept at a compaction.
 - `compaction.reserveTokens`: room kept for the summary request. Pi also compacts when the context passes its window minus this, so on a small window a compaction can happen below `compactAt`.
-- `compaction.enabled`: when false, no compaction happens at `compactAt` or on overflow; `tape(action='compact')` and `/compact` still compact.
+- `compaction.enabled`: when false, no compaction runs at `compactAt` or on overflow; `tape(action='compact')` and `/compact` still compact.
 
 Invalid settings produce a startup warning. An invalid `compactAt` disables the turn-end threshold; other invalid settings use their defaults.
 
 ## 7. Human interface
 
-A compaction shows as Pi's compaction message; expanded, it shows the summary. Pi shows its compaction indicator for its own triggers and `/compact`. For a compaction at the end of a turn, the working indicator reads `Compacting context... (<interrupt key> to cancel)`, as Pi's does, and Escape cancels the compaction, not the run. A failed compaction shows its error.
+A compaction shows as Pi's compaction message; expanded, it shows the summary. Pi shows its compaction indicator for its own triggers and `/compact`. For a compaction at the end of a turn, the working indicator reads `Compacting context... (<interrupt key> to cancel)`, as Pi's does. Pressing the configured interrupt key cancels the compaction. A failed compaction shows its error.
 
-The dream notice is an entry outside the model's context, always expanded and styled like Pi's changelog:
+The Dream notice is an entry outside the model's context, always expanded:
 
 ```text
 ────────
