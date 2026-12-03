@@ -14,6 +14,18 @@ childProcess.spawn = (command, args, options) => {
 	spawned.push({ command, args, options, listeners });
 	return { pid: 999999, on(event, listener) { listeners[event] = listener; }, unref() {} };
 };
+let beforeRename;
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+	beforeRename?.(from, to);
+	return rename(from, to);
+};
+let beforeUnlink;
+const unlink = fs.unlinkSync;
+fs.unlinkSync = (file) => {
+	beforeUnlink?.(file);
+	return unlink(file);
+};
 syncBuiltinESMExports();
 
 const dream = await loadDreamModule();
@@ -246,12 +258,14 @@ test("lock mutex excludes concurrent acquisition, recovers after crash, and pres
 	fs.utimesSync(lock, (now - 3 * hour) / 1000, (now - 3 * hour) / 1000);
 
 	// Live mutex blocks concurrent acquisition and leaves the lock untouched.
-	fs.writeFileSync(mutex, `${process.pid} live-token\n`);
+	fs.mkdirSync(mutex);
+	const live = path.join(mutex, `${process.pid}-live`);
+	fs.writeFileSync(live, "");
 	assert.equal(await dream.maybeStartDream("tui", now), "locked");
 	assert.match(fs.readFileSync(lock, "utf-8"), /stale-id/);
 
 	// Dead mutex from a crashed reclaimer is automatically recovered.
-	fs.writeFileSync(mutex, "999999 dead-token\n");
+	fs.renameSync(live, path.join(mutex, "2147483647-dead"));
 	assert.equal(await dream.maybeStartDream("tui", now + 2 * hour), "started");
 	assert.equal(fs.existsSync(mutex), false);
 	const newLockContent = fs.readFileSync(lock, "utf-8");
@@ -267,6 +281,83 @@ test("lock mutex excludes concurrent acquisition, recovers after crash, and pres
 		delete process.env.PI_TAPE_DREAM;
 	}
 	assert.equal(fs.readFileSync(lock, "utf-8"), newLockContent);
+});
+
+test("a mutex that expires while staging retries with a new owner", async () => {
+	const hour = 60 * 60_000;
+	const now = Date.now() + 13 * hour;
+	const mutex = path.join(dreamDir, "lock.mutex");
+	writeSettings({ enabled: true, minMessages: 0 });
+	fs.writeFileSync(path.join(dreamDir, "state.json"), JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
+	const owners = [];
+	beforeRename = (from, to) => {
+		if (to !== mutex) return;
+		const [owner] = fs.readdirSync(from);
+		if (owners.length === 0) fs.utimesSync(path.join(from, owner), 1, 1);
+		owners.push(owner);
+	};
+	try {
+		assert.equal(await dream.maybeStartDream("tui", now), "started");
+	} finally {
+		beforeRename = undefined;
+	}
+	assert.equal(owners.length, 2);
+	assert.notEqual(owners[0], owners[1]);
+	assert.equal(fs.existsSync(mutex), false);
+});
+
+test("a legacy mutex file blocks acquisition until it expires", async () => {
+	const hour = 60 * 60_000;
+	const now = Date.now() + 15 * hour;
+	const mutex = path.join(dreamDir, "lock.mutex");
+	writeSettings({ enabled: true, minMessages: 0 });
+	fs.writeFileSync(path.join(dreamDir, "state.json"), JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
+	fs.writeFileSync(mutex, `${process.pid} legacy\n`);
+	assert.equal(await dream.maybeStartDream("tui", now), "locked");
+	fs.utimesSync(mutex, 1, 1);
+	assert.equal(await dream.maybeStartDream("tui", now + hour), "started");
+	assert.equal(fs.existsSync(mutex), false);
+});
+
+test("a second stale mutex reclaimer cannot evict the first winner", async () => {
+	const hour = 60 * 60_000;
+	const now = Date.now() + 18 * hour;
+	const lock = path.join(dreamDir, "lock");
+	const mutex = `${lock}.mutex`;
+	const winner = `${process.pid}-winner`;
+	const stale = path.join(mutex, `${process.pid}-stale`);
+	const staged = `${mutex}.winner`;
+	const winnerLock = `${process.pid} ${iso(now - 3 * hour)} winner\n`;
+	writeSettings({ enabled: true, minMessages: 0 });
+	fs.writeFileSync(path.join(dreamDir, "state.json"), JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
+	fs.mkdirSync(mutex);
+	fs.writeFileSync(stale, "");
+	fs.utimesSync(stale, 1, 1);
+	fs.mkdirSync(staged);
+	fs.writeFileSync(path.join(staged, winner), "");
+
+	let interleaved = false;
+	beforeUnlink = (file) => {
+		if (file === stale) {
+			// A observes the same stale mutex, wins, and is still in its critical section.
+			unlink(stale);
+			fs.rmdirSync(mutex);
+			fs.renameSync(staged, mutex);
+			fs.writeFileSync(lock, winnerLock);
+			fs.utimesSync(lock, (now - 3 * hour) / 1000, (now - 3 * hour) / 1000);
+			interleaved = true;
+		}
+	};
+	let result;
+	try {
+		result = await dream.maybeStartDream("tui", now);
+	} finally {
+		beforeUnlink = undefined;
+	}
+	assert.equal(interleaved, true);
+	assert.equal(result, "locked");
+	assert.deepEqual(fs.readdirSync(mutex), [winner]);
+	assert.equal(fs.readFileSync(lock, "utf-8"), winnerLock);
 });
 
 test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));

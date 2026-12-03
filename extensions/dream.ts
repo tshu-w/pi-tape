@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -208,55 +209,75 @@ function lockIsFresh(now: number): boolean {
 	}
 }
 
+function mutexHasExpired(since: number): boolean {
+	return Date.now() - since >= LOCK_MUTEX_STALE_MS;
+}
+
+function mutexIsStale(pid: number, since: number): boolean {
+	return (Number.isInteger(pid) && pid > 0 && !processAlive(pid)) || mutexHasExpired(since);
+}
+
+function reclaimLockMutex(mutex: string): void {
+	const stat = fs.statSync(mutex);
+	if (!stat.isDirectory()) {
+		// Recover pre-upgrade mutex files. Unlink cannot remove a new mutex directory.
+		const pid = Number(fs.readFileSync(mutex, "utf-8").trim().split(/\s+/)[0]);
+		if (mutexIsStale(pid, stat.mtimeMs)) fs.unlinkSync(mutex);
+		return;
+	}
+	const [owner] = fs.readdirSync(mutex);
+	if (owner) {
+		const marker = path.join(mutex, owner);
+		const pid = Number(owner.split("-", 1)[0]);
+		if (!mutexIsStale(pid, fs.statSync(marker).mtimeMs)) return;
+		fs.unlinkSync(marker);
+	}
+	fs.rmdirSync(mutex);
+}
+
 function withLockMutex<T>(fn: () => T, retries = 0): T | undefined {
 	fs.mkdirSync(dreamDir(), { recursive: true });
 	const mutex = `${lockPath()}.mutex`;
-	const token = `${process.pid} ${Math.random().toString(36).slice(2)}\n`;
-	const tryAcquire = () => {
+	for (let stage = 0; stage < 2; stage++) {
+		const owner = `${process.pid}-${randomUUID()}`;
+		const staged = `${mutex}.${owner}`;
+		const tryAcquire = () => {
+			try {
+				// Publish the owner marker with the directory. Rename cannot replace a nonempty directory.
+				fs.renameSync(staged, mutex);
+				return true;
+			} catch (error) {
+				if (!["EEXIST", "ENOTEMPTY", "ENOTDIR", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+				return false;
+			}
+		};
+		let acquired = false;
 		try {
-			fs.writeFileSync(mutex, token, { flag: "wx" });
-			return true;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			return false;
-		}
-	};
-	let acquired = false;
-	try {
-		for (let attempt = 0; attempt <= retries && !acquired; attempt++) {
-			acquired = tryAcquire();
-			if (acquired) break;
-			let stale = false;
-			try {
-				const stat = fs.statSync(mutex);
-				const pid = Number(fs.readFileSync(mutex, "utf-8").trim().split(/\s+/)[0]);
-				stale = (Number.isInteger(pid) && pid > 0 && !processAlive(pid)) || Date.now() - stat.mtimeMs >= LOCK_MUTEX_STALE_MS;
-			} catch {
+			fs.mkdirSync(staged);
+			fs.writeFileSync(path.join(staged, owner), "");
+			for (let attempt = 0; attempt <= retries; attempt++) {
 				acquired = tryAcquire();
+				if (!acquired) {
+					try { reclaimLockMutex(mutex); } catch {}
+					acquired = tryAcquire();
+				}
 				if (acquired) break;
+				if (attempt < retries) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
 			}
-			if (stale) {
-				try {
-					const dead = `${mutex}.${process.pid}.dead`;
-					fs.renameSync(mutex, dead);
-					fs.rmSync(dead, { force: true });
-				} catch {}
-				acquired = tryAcquire();
-				if (acquired) break;
-			}
-			if (attempt < retries) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
-		}
-		if (!acquired) return undefined;
-		return fn();
-	} catch {
-		return undefined;
-	} finally {
-		if (acquired) {
+			if (!acquired) return undefined;
+			if (!mutexHasExpired(fs.statSync(path.join(mutex, owner)).mtimeMs)) return fn();
+			// A pause before publication can exhaust the lease. Retry with a new owner marker.
+		} catch {
+			return undefined;
+		} finally {
 			try {
-				if (fs.readFileSync(mutex, "utf-8") === token) fs.rmSync(mutex, { force: true });
+				const dir = acquired ? mutex : staged;
+				fs.unlinkSync(path.join(dir, owner));
+				fs.rmdirSync(dir);
 			} catch {}
 		}
 	}
+	return undefined;
 }
 
 function acquireLock(now: number, id: string): boolean {
