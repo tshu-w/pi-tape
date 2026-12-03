@@ -206,6 +206,7 @@ test("successful writes and edits at 90% of either cap append the exact notice",
 	assert.equal(result("write"), undefined);
 	setIndex(Array.from({ length: 90 }, () => "fact").join("\n"));
 	assert.equal(result("edit").content[1].text, "[MEMORY.md is at 90/100 lines, 0.4KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]");
+	assert.equal(result("edit", `@${index}`).content[1].text, "[MEMORY.md is at 90/100 lines, 0.4KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]");
 	assert.equal(result("write", index, true), undefined);
 	setIndex("x".repeat(9216));
 	assert.match(result("write").content[1].text, /1\/100 lines, 9\.0KB\/10KB/);

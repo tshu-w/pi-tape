@@ -66,8 +66,12 @@ function textContent(content: any, calls = false): string {
 		return "";
 	}).filter(Boolean).join("\n\n");
 }
+function isoTimestamp(value: unknown): string {
+	const date = typeof value === "string" || typeof value === "number" ? new Date(value) : new Date(0);
+	return Number.isNaN(date.getTime()) ? new Date(0).toISOString() : date.toISOString();
+}
 function items(entry: any, sessionFile?: string): Item[] {
-	const base = { entryId: entry.id, timestamp: new Date(entry.timestamp ?? 0).toISOString(), sessionFile };
+	const base = { entryId: entry.id, timestamp: isoTimestamp(entry.timestamp), sessionFile };
 	const anchor = entry.message?.details?.tapeAnchor;
 	if (anchor?.version === 1 && typeof anchor.summary === "string") return [{ ...base, kind: "compaction", role: "compaction", text: anchor.summary }];
 	if (entry.type === "compaction" || entry.type === "branch_summary") return [{ ...base, kind: entry.type, role: entry.type, text: entry.summary ?? "" }];

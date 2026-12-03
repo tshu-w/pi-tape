@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import test from "node:test";
@@ -70,6 +70,8 @@ test("a dream run edits only memory files and the next startup shows its diff on
 	try {
 		handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
 		assert.equal(await call("edit", { path: "tape/memory/MEMORY.md" }), undefined);
+		assert.equal(await call("edit", { path: `@${index}` }), undefined);
+		assert.equal(await call("edit", { path: "tape/memory/my\u00A0note.md" }), undefined);
 		assert.equal(await call("edit", { path: path.join(memory, "kept.md") }), undefined);
 		assert.equal(await call("write", { path: path.join(memory, "topic.md") }), undefined);
 		fs.symlinkSync(path.join(agentDir, "outside.md"), path.join(memory, "outside-link.md"));
@@ -194,12 +196,14 @@ test("user-role text is never excluded by an agent-looking prefix", () => {
 		entry("literal", since + 1, textMessage("user", '<agent-message>literal user text</agent-message>')),
 		entry("empty", since + 2, textMessage("user", "")),
 		entry("assistant-only", since + 3, textMessage("assistant", "assistant without a summary")),
+		entry("assistant-string", since + 4, { role: "assistant", content: "plain string assistant reply", timestamp: since + 4 }),
 	]);
 	const input = dream.buildDreamInput(since, since + 100);
 	assert.equal(input.messages, 2);
-	assert.equal(input.entries, 1);
+	assert.equal(input.entries, 2);
 	assert.match(input.text, /literal user text/);
 	assert.match(input.text, /assistant without a summary/);
+	assert.match(input.text, /plain string assistant reply/);
 });
 
 test("no-change and failed notices retain the report link when collapsed", () => {
@@ -228,6 +232,41 @@ test("a fresh lock excludes another run, while a lock older than two hours is ig
 	assert.equal(await dream.maybeStartDream("tui", now), "locked");
 	fs.utimesSync(lock, (now - 3 * hour) / 1000, (now - 3 * hour) / 1000);
 	assert.equal(await dream.maybeStartDream("tui", now + hour), "started");
+});
+
+test("lock mutex excludes concurrent acquisition, recovers after crash, and preserves newer owners", async () => {
+	const hour = 60 * 60_000;
+	const now = Date.now() + 10 * hour;
+	writeSettings({ enabled: true, minMessages: 0 });
+	const statePath = path.join(dreamDir, "state.json");
+	fs.writeFileSync(statePath, JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
+	const lock = path.join(dreamDir, "lock");
+	const mutex = `${lock}.mutex`;
+	fs.writeFileSync(lock, "999999 2026-01-01T00:00:00.000Z stale-id\n");
+	fs.utimesSync(lock, (now - 3 * hour) / 1000, (now - 3 * hour) / 1000);
+
+	// Live mutex blocks concurrent acquisition and leaves the lock untouched.
+	fs.writeFileSync(mutex, `${process.pid} live-token\n`);
+	assert.equal(await dream.maybeStartDream("tui", now), "locked");
+	assert.match(fs.readFileSync(lock, "utf-8"), /stale-id/);
+
+	// Dead mutex from a crashed reclaimer is automatically recovered.
+	fs.writeFileSync(mutex, "999999 dead-token\n");
+	assert.equal(await dream.maybeStartDream("tui", now + 2 * hour), "started");
+	assert.equal(fs.existsSync(mutex), false);
+	const newLockContent = fs.readFileSync(lock, "utf-8");
+	assert.ok(!newLockContent.includes("stale-id"));
+
+	// An old run shutting down cannot delete a lock owned by a newer run.
+	fs.writeFileSync(statePath, JSON.stringify({ lastRun: { id: "old-id", since: iso(now), startedAt: iso(now) } }));
+	process.env.PI_TAPE_DREAM = "1";
+	try {
+		handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
+		handlers.session_shutdown({ type: "session_shutdown" }, { cwd: agentDir });
+	} finally {
+		delete process.env.PI_TAPE_DREAM;
+	}
+	assert.equal(fs.readFileSync(lock, "utf-8"), newLockContent);
 });
 
 test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));

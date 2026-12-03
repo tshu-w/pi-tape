@@ -163,7 +163,7 @@ export function createMemory(pi: ExtensionAPI) {
 
 		toolResult(event: ToolResultEvent, ctx: ExtensionContext): ToolResultEventResult | undefined {
 			if (event.isError || (event.toolName !== "write" && event.toolName !== "edit") || typeof event.input?.path !== "string") return;
-			const requested = path.resolve(ctx.cwd, event.input.path.replace(/^~(?=$|\/)/, os.homedir()));
+			const requested = path.resolve(ctx.cwd, event.input.path.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "").replace(/^~(?=$|\/)/, os.homedir()));
 			let target: string;
 			try { target = fs.realpathSync(requested); } catch { return; }
 			let index: string;

@@ -158,4 +158,20 @@ test("scan resolves currentFile once per search instead of per entry", async (t)
 	assert.equal(realpathMock.mock.calls.length, 1);
 });
 
+test("invalid entry timestamps degrade safely without breaking cross-session search", async () => {
+	const badTimestampFile = path.join(customSessionDir, "bad-timestamp.jsonl");
+	fs.writeFileSync(badTimestampFile, [
+		JSON.stringify({ type: "session", cwd }),
+		JSON.stringify({ type: "message", id: "bad-ts-entry", timestamp: "not-a-date", message: textMessage("user", "bad-ts-marker broken") }),
+		JSON.stringify({ type: "message", id: "good-ts-entry", timestamp: "2026-08-01T12:00:00.000Z", message: textMessage("user", "bad-ts-marker valid") }),
+	].join("\n"));
+	try {
+		const search = await executeHistory({ action: "search", query: "bad-ts-marker", scope: "all" }, undefined, ctx, { entryIds: new Set(), entries: [] });
+		assert.deepEqual(search.details.results.map(r => r.entryId), ["good-ts-entry", "bad-ts-entry"]);
+		assert.equal(search.details.results[1].timestamp, "1970-01-01T00:00:00.000Z");
+	} finally {
+		fs.rmSync(badTimestampFile, { force: true });
+	}
+});
+
 test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));

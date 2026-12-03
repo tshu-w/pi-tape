@@ -14,6 +14,8 @@ const ENTRY_TYPE = "tape-dream";
 const HOUR_MS = 60 * 60 * 1000;
 const CHECK_INTERVAL_MS = HOUR_MS;
 const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
+const LOCK_MUTEX_STALE_MS = 10_000;
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const RUNS_KEPT = 10;
 const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DREAM_REQUEST = "Run the tape dream now.";
@@ -206,26 +208,90 @@ function lockIsFresh(now: number): boolean {
 	}
 }
 
-function acquireLock(now: number): boolean {
+function withLockMutex<T>(fn: () => T, retries = 0): T | undefined {
 	fs.mkdirSync(dreamDir(), { recursive: true });
-	const content = `${process.pid} ${new Date(now).toISOString()}\n`;
-	try {
-		fs.writeFileSync(lockPath(), content, { flag: "wx" });
-		return true;
-	} catch {
-		if (lockIsFresh(now)) return false;
+	const mutex = `${lockPath()}.mutex`;
+	const token = `${process.pid} ${Math.random().toString(36).slice(2)}\n`;
+	const tryAcquire = () => {
 		try {
-			fs.rmSync(lockPath(), { force: true });
-			fs.writeFileSync(lockPath(), content, { flag: "wx" });
+			fs.writeFileSync(mutex, token, { flag: "wx" });
 			return true;
-		} catch {
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			return false;
+		}
+	};
+	let acquired = false;
+	try {
+		for (let attempt = 0; attempt <= retries && !acquired; attempt++) {
+			acquired = tryAcquire();
+			if (acquired) break;
+			let stale = false;
+			try {
+				const stat = fs.statSync(mutex);
+				const pid = Number(fs.readFileSync(mutex, "utf-8").trim().split(/\s+/)[0]);
+				stale = (Number.isInteger(pid) && pid > 0 && !processAlive(pid)) || Date.now() - stat.mtimeMs >= LOCK_MUTEX_STALE_MS;
+			} catch {
+				acquired = tryAcquire();
+				if (acquired) break;
+			}
+			if (stale) {
+				try {
+					const dead = `${mutex}.${process.pid}.dead`;
+					fs.renameSync(mutex, dead);
+					fs.rmSync(dead, { force: true });
+				} catch {}
+				acquired = tryAcquire();
+				if (acquired) break;
+			}
+			if (attempt < retries) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+		}
+		if (!acquired) return undefined;
+		return fn();
+	} catch {
+		return undefined;
+	} finally {
+		if (acquired) {
+			try {
+				if (fs.readFileSync(mutex, "utf-8") === token) fs.rmSync(mutex, { force: true });
+			} catch {}
 		}
 	}
 }
 
+function acquireLock(now: number, id: string): boolean {
+	return withLockMutex(() => {
+		const lock = lockPath();
+		const content = `${process.pid} ${new Date(now).toISOString()} ${id}\n`;
+		try {
+			fs.writeFileSync(lock, content, { flag: "wx" });
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+		}
+		if (lockIsFresh(now)) return false;
+		const tmp = `${lock}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, content);
+		fs.renameSync(tmp, lock);
+		return true;
+	}) ?? false;
+}
+
+function lockOwner(lock: string): string | undefined {
+	try {
+		const parts = fs.readFileSync(lock, "utf-8").trim().split(/\s+/);
+		return parts.length >= 3 ? parts[2] : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function releaseLock(id: string): void {
-	if (readState().lastRun?.id === id) fs.rmSync(lockPath(), { force: true });
+	withLockMutex(() => {
+		const lock = lockPath();
+		const owner = lockOwner(lock);
+		if (owner ? owner === id : readState().lastRun?.id === id) fs.rmSync(lock, { force: true });
+	}, 3);
 }
 
 function newRunId(now: number): string {
@@ -318,7 +384,8 @@ async function countUserMessagesSince(sinceMs: number, enough: number): Promise<
 
 function messageText(message: any): string {
 	return typeof message?.content === "string" ? message.content
-		: (message?.content ?? []).filter((part: any) => part?.type === "text").map((part: any) => part.text).join("\n");
+		: Array.isArray(message?.content) ? message.content.filter((part: any) => part?.type === "text").map((part: any) => part.text).join("\n")
+		: "";
 }
 
 /** Latest summaries, full user messages, and later assistant entries in (since, until]. */
@@ -354,7 +421,7 @@ export function buildDreamInput(sinceMs: number, untilMs: number): { text: strin
 					if (Buffer.byteLength(excerpt + char, "utf-8") > 600) break;
 					excerpt += char;
 				}
-				const calls = (message.content ?? []).filter((part: any) => part?.type === "toolCall")
+				const calls = (Array.isArray(message.content) ? message.content : []).filter((part: any) => part?.type === "toolCall")
 					.map((part: any) => `tool_call ${part.name} ${JSON.stringify(part.arguments)}`);
 				text = [excerpt, ...calls].filter(Boolean).join("\n");
 				if (!text) continue;
@@ -391,11 +458,11 @@ export async function maybeStartDream(mode: string, now = Date.now(), onExit?: (
 	const since = state.lastSuccess ?? state.firstSince ?? new Date(now - settings.minHours * HOUR_MS).toISOString();
 	if (!state.lastSuccess && !state.firstSince) writeState({ ...state, firstSince: since });
 	if (await countUserMessagesSince(Date.parse(since), settings.minMessages) < settings.minMessages) return "too-few-messages";
-	if (!acquireLock(now)) return "locked";
+	const id = newRunId(now);
+	if (!acquireLock(now, id)) return "locked";
 
 	const startedAt = new Date(now).toISOString();
 	pruneRuns(RUNS_KEPT - 1);
-	const id = newRunId(now);
 	writeState({ ...readState(), lastAttempt: startedAt, lastRun: { id, since, startedAt } });
 
 	const fail = (error: unknown) => {
@@ -602,7 +669,7 @@ export function dreamToolCall(event: ToolCallEvent, ctx: ExtensionContext): Tool
 	if (event.toolName !== "edit" && event.toolName !== "write") return undefined;
 	if (!activeRun) return { block: true, reason: "No active dream run; memory edits cannot be backed up." };
 
-	const requested = path.resolve(ctx.cwd, String(event.input?.path ?? "").replace(/^~(?=$|\/)/, os.homedir()));
+	const requested = path.resolve(ctx.cwd, String(event.input?.path ?? "").replace(UNICODE_SPACES, " ").replace(/^@/, "").replace(/^~(?=$|\/)/, os.homedir()));
 	const target = realTarget(requested);
 	const label = editableLabel(target);
 	if (!label) {
