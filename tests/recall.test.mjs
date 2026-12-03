@@ -112,4 +112,50 @@ test("view accepts the home-relative sessionFile printed by search", async () =>
 	assert.match(view.content[0].text, /fork duplicated marker/);
 });
 
+test("scope=cwd skips full parse on mismatched header and keeps corrupt-first-line fallback", async (t) => {
+	const otherCwdFile = path.join(customSessionDir, "other-cwd.jsonl");
+	const corruptFallbackFile = path.join(customSessionDir, "corrupt-first-line.jsonl");
+	const corruptOnlyFile = path.join(customSessionDir, "corrupt-only.jsonl");
+	fs.writeFileSync(otherCwdFile, [
+		JSON.stringify({ type: "session", cwd: "/tmp/pi-tape-other-project" }),
+		JSON.stringify({ type: "message", id: "other-cwd-entry", timestamp: "2026-08-01T10:05:00.000Z", message: textMessage("user", "cwd-header-marker other") }),
+	].join("\n"));
+	fs.writeFileSync(corruptFallbackFile, [
+		"{not valid json",
+		JSON.stringify({ type: "session", cwd }),
+		JSON.stringify({ type: "message", id: "corrupt-fallback-entry", timestamp: "2026-08-01T10:06:00.000Z", message: textMessage("user", "cwd-header-marker fallback") }),
+	].join("\n"));
+	fs.writeFileSync(corruptOnlyFile, [
+		"{not valid json",
+		JSON.stringify({ type: "message", id: "corrupt-only-entry", timestamp: "2026-08-01T10:07:00.000Z", message: textMessage("user", "cwd-header-marker headless") }),
+	].join("\n"));
+	try {
+		const parseMock = t.mock.method(JSON, "parse");
+		const cwdSearch = await executeHistory({ action: "search", query: "cwd-header-marker", scope: "cwd" }, undefined, ctx, { entryIds: new Set(), entries: [] });
+		assert.deepEqual(cwdSearch.details.results.map(r => r.entryId), ["corrupt-fallback-entry"]);
+		const parsedInputs = parseMock.mock.calls.map(call => String(call.arguments[0]));
+		assert.ok(parsedInputs.some(line => line.includes("cwd-header-marker fallback")), "corrupt first line should fall back to full parse");
+		assert.ok(!parsedInputs.some(line => line.includes("cwd-header-marker other")), "mismatched cwd session should skip full parse");
+
+		const allSearch = await executeHistory({ action: "search", query: "cwd-header-marker", scope: "all" }, undefined, ctx, { entryIds: new Set(), entries: [] });
+		assert.deepEqual(allSearch.details.results.map(r => r.entryId), ["corrupt-only-entry", "corrupt-fallback-entry", "other-cwd-entry"]);
+	} finally {
+		for (const file of [otherCwdFile, corruptFallbackFile, corruptOnlyFile]) fs.rmSync(file, { force: true });
+	}
+});
+
+test("scan resolves currentFile once per search instead of per entry", async (t) => {
+	const manyEntries = Array.from({ length: 20 }, (_, i) => ({
+		type: "message",
+		id: `batch-entry-${i}`,
+		timestamp: new Date(Date.parse("2026-08-01T11:00:00.000Z") + i * 1000).toISOString(),
+		message: textMessage("user", `batch-realpath-marker ${i}`),
+	}));
+	const manyCtx = makeCtx({ cwd, sessionFile: closedSessionFile, sessionDir: customSessionDir, branch: manyEntries, entries: manyEntries });
+	const realpathMock = t.mock.method(fs.realpathSync, "native");
+	const search = await executeHistory({ action: "search", query: "batch-realpath-marker", scope: "session" }, undefined, manyCtx, { entryIds: new Set(), entries: [] });
+	assert.equal(search.details.total, 20);
+	assert.equal(realpathMock.mock.calls.length, 1);
+});
+
 test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));

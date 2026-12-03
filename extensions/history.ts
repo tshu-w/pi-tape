@@ -104,6 +104,44 @@ function preview(text: string, term?: string): string {
 function row(item: Item, term?: string, showFile = false): string {
 	return `${header(item)}\n  ${preview(item.text, term)}${showFile && item.sessionFile ? `\n  sessionFile: ${displayPath(item.sessionFile)}` : ""}`;
 }
+function readSessionHeader(file: string, signal?: AbortSignal): { hasHeader: boolean; cwd?: string } | undefined {
+	let fd: number;
+	try { fd = fs.openSync(file, "r"); } catch (error: any) {
+		if (error.code === "ENOENT") return undefined;
+		throw error;
+	}
+	try {
+		const chunk = Buffer.allocUnsafe(4096);
+		const parts: Buffer[] = [];
+		let total = 0;
+		let line: string | undefined;
+		while (total < 65536) {
+			aborted(signal);
+			const bytes = fs.readSync(fd, chunk, 0, chunk.length, null);
+			if (bytes === 0) {
+				line = parts.length ? Buffer.concat(parts, total).toString("utf8") : "";
+				break;
+			}
+			const slice = chunk.subarray(0, bytes);
+			const newline = slice.indexOf(0x0a);
+			if (newline !== -1) {
+				line = parts.length
+					? Buffer.concat([...parts, slice.subarray(0, newline)], total + newline).toString("utf8")
+					: slice.subarray(0, newline).toString("utf8");
+				break;
+			}
+			parts.push(Buffer.from(slice));
+			total += bytes;
+		}
+		if (!line?.trim()) return { hasHeader: false };
+		let entry: any;
+		try { entry = JSON.parse(line); } catch { return { hasHeader: false }; }
+		if (entry?.type === "session") return { hasHeader: true, cwd: entry.cwd };
+		return { hasHeader: false };
+	} finally {
+		fs.closeSync(fd);
+	}
+}
 function parsedSession(file: string, signal?: AbortSignal): { cwd?: string; entries: any[] } | undefined {
 	let raw: string;
 	try { raw = fs.readFileSync(file, "utf8"); } catch (error: any) {
@@ -122,7 +160,7 @@ function parsedSession(file: string, signal?: AbortSignal): { cwd?: string; entr
 	}
 	return { cwd, entries };
 }
-function sessionFiles(sessionDir?: string, sessionFile?: string, signal?: AbortSignal): string[] {
+function sessionFiles(sessionDir?: string, resolvedSessionFile?: string, signal?: AbortSignal): string[] {
 	const root = path.join(getAgentDir(), "sessions");
 	const dirs: string[] = [];
 	if (fs.existsSync(root)) for (const dir of fs.readdirSync(root, { withFileTypes: true })) {
@@ -131,7 +169,7 @@ function sessionFiles(sessionDir?: string, sessionFile?: string, signal?: AbortS
 	}
 	if (sessionDir) dirs.push(sessionDir);
 	const files = new Set<string>();
-	if (sessionFile) files.add(resolved(sessionFile));
+	if (resolvedSessionFile) files.add(resolvedSessionFile);
 	for (const dir of dirs) {
 		aborted(signal);
 		if (!fs.existsSync(dir)) continue;
@@ -209,9 +247,10 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 	}
 	const manager = ctx.sessionManager;
 	const currentFile = manager.getSessionFile();
+	const resolvedCurrentFile = currentFile ? resolved(currentFile) : undefined;
 	const currentEntries = manager.getEntries();
 	const sessionDir = manager.getSessionDir();
-	const sameFile = (file?: string) => file === undefined || !!currentFile && resolved(file) === resolved(currentFile);
+	const sameFile = (file?: string) => file === undefined || !!resolvedCurrentFile && resolved(file) === resolvedCurrentFile;
 	if (params.action === "search") {
 		if (params.entryId !== undefined || params.sessionFile !== undefined || params.around !== undefined) throw new Error("`entryId`, `sessionFile`, and `around` are only valid for view.");
 		const start = time(params.start, "start");
@@ -240,11 +279,11 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 			excludedRecords.set(sourceEntry.id, keys);
 		}
 		const matches: { item: Item; term?: string }[] = [];
-		const scan = (entries: any[], file?: string) => {
+		const scan = (entries: any[], file?: string, isCurrent = sameFile(file)) => {
 			for (const entry of entries) {
 				aborted(signal);
 				for (const item of items(entry, file)) {
-					if (sameFile(file) && item.kind !== "compaction" && excludedRecords.get(entry.id)?.has(recordKey(item))) continue;
+					if (isCurrent && item.kind !== "compaction" && excludedRecords.get(entry.id)?.has(recordKey(item))) continue;
 					if (!kinds.includes(item.kind)) continue;
 					const timestamp = Date.parse(item.timestamp);
 					if (start !== undefined && timestamp < start || end !== undefined && timestamp > end) continue;
@@ -255,11 +294,16 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 				}
 			}
 		};
-		if (scope === "session" || scope === "branch") scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile);
-		else for (const file of sessionFiles(sessionDir, currentFile, signal)) {
+		if (scope === "session" || scope === "branch") scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
+		else for (const file of sessionFiles(sessionDir, resolvedCurrentFile, signal)) {
 			aborted(signal);
-			const parsed = sameFile(file) ? { cwd: ctx.cwd, entries: currentEntries } : parsedSession(file, signal);
-			if (parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd)) scan(parsed.entries, file);
+			const isCurrent = !!resolvedCurrentFile && file === resolvedCurrentFile;
+			if (!isCurrent && scope === "cwd") {
+				const header = readSessionHeader(file, signal);
+				if (!header || header.hasHeader && header.cwd !== ctx.cwd) continue;
+			}
+			const parsed = isCurrent ? { cwd: ctx.cwd, entries: currentEntries } : parsedSession(file, signal);
+			if (parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd)) scan(parsed.entries, file, isCurrent);
 		}
 		matches.sort((a, b) => b.item.timestamp.localeCompare(a.item.timestamp));
 		const seen = new Set<string>();
