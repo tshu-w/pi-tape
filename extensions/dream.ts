@@ -220,7 +220,7 @@ function reclaimLockMutex(mutex: string): void {
 	fs.rmdirSync(mutex);
 }
 
-function withLockMutex<T>(fn: () => T, retries = 0): T | undefined {
+function withLockMutex<T>(fn: (held: () => boolean) => T, retries = 0): T | undefined {
 	fs.mkdirSync(dreamDir(), { recursive: true });
 	const mutex = `${lockPath()}.mutex`;
 	const owner = `${process.pid}-${randomUUID()}`;
@@ -247,7 +247,8 @@ function withLockMutex<T>(fn: () => T, retries = 0): T | undefined {
 			if (acquired) break;
 			if (attempt < retries) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
 		}
-		return acquired ? fn() : undefined;
+		// A pause inside fn can outlast the lease; check `held` right before each write.
+		return acquired ? fn(() => fs.existsSync(path.join(mutex, owner))) : undefined;
 	} catch {
 		return undefined;
 	} finally {
@@ -260,7 +261,7 @@ function withLockMutex<T>(fn: () => T, retries = 0): T | undefined {
 }
 
 function acquireLock(now: number, id: string): boolean {
-	return withLockMutex(() => {
+	return withLockMutex((held) => {
 		const lock = lockPath();
 		const content = `${process.pid} ${new Date(now).toISOString()} ${id}\n`;
 		try {
@@ -272,6 +273,10 @@ function acquireLock(now: number, id: string): boolean {
 		if (lockIsFresh(now)) return false;
 		const tmp = `${lock}.${process.pid}.tmp`;
 		fs.writeFileSync(tmp, content);
+		if (!held()) {
+			fs.rmSync(tmp);
+			return false;
+		}
 		fs.renameSync(tmp, lock);
 		return true;
 	}) ?? false;
@@ -287,10 +292,10 @@ function lockOwner(lock: string): string | undefined {
 }
 
 function releaseLock(id: string): void {
-	withLockMutex(() => {
+	withLockMutex((held) => {
 		const lock = lockPath();
 		const owner = lockOwner(lock);
-		if (owner ? owner === id : readState().lastRun?.id === id) fs.rmSync(lock, { force: true });
+		if ((owner ? owner === id : readState().lastRun?.id === id) && held()) fs.rmSync(lock, { force: true });
 	}, 3);
 }
 

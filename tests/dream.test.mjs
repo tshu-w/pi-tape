@@ -20,6 +20,12 @@ fs.unlinkSync = (file) => {
 	beforeUnlink?.(file);
 	return unlink(file);
 };
+let beforeStat;
+const stat = fs.statSync;
+fs.statSync = (file, ...rest) => {
+	beforeStat?.(file);
+	return stat(file, ...rest);
+};
 syncBuiltinESMExports();
 
 const dream = await loadDreamModule();
@@ -275,6 +281,40 @@ test("lock mutex excludes concurrent acquisition, recovers after crash, and pres
 		delete process.env.PI_TAPE_DREAM;
 	}
 	assert.equal(fs.readFileSync(lock, "utf-8"), newLockContent);
+});
+
+test("a holder whose mutex was reclaimed during a pause does not replace the lock", async () => {
+	const hour = 60 * 60_000;
+	const now = Date.now() + 16 * hour;
+	const lock = path.join(dreamDir, "lock");
+	const mutex = `${lock}.mutex`;
+	const staleLock = `${process.pid} ${iso(now - 3 * hour)} stale\n`;
+	writeSettings({ enabled: true, minMessages: 0 });
+	fs.writeFileSync(path.join(dreamDir, "state.json"), JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
+	fs.writeFileSync(lock, staleLock);
+	fs.utimesSync(lock, (now - 3 * hour) / 1000, (now - 3 * hour) / 1000);
+	const other = path.join(mutex, `${process.pid}-other`);
+	let reclaimed = false;
+	beforeStat = (file) => {
+		if (file !== lock || reclaimed) return;
+		// Another process reclaims the mutex while this one is paused after the freshness check.
+		for (const name of fs.readdirSync(mutex)) unlink(path.join(mutex, name));
+		fs.writeFileSync(other, "");
+		reclaimed = true;
+	};
+	let result;
+	try {
+		result = await dream.maybeStartDream("tui", now);
+	} finally {
+		beforeStat = undefined;
+	}
+	assert.equal(reclaimed, true);
+	assert.equal(result, "locked");
+	assert.equal(fs.readFileSync(lock, "utf-8"), staleLock);
+	assert.equal(fs.existsSync(`${lock}.${process.pid}.tmp`), false);
+	assert.deepEqual(fs.readdirSync(mutex), [`${process.pid}-other`]);
+	unlink(other);
+	fs.rmdirSync(mutex);
 });
 
 test("a second stale mutex reclaimer cannot evict the first winner", async () => {
