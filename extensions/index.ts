@@ -151,11 +151,7 @@ export default function (pi: ExtensionAPI) {
 		},
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) throw new Error("Operation aborted");
-			if (params.action !== "compact") {
-				const branch = ctx.sessionManager.getBranch();
-				const projection = buildSessionProjection(branch);
-				return executeHistory({ ...params, action: params.action }, signal, ctx, { entryIds: legacyVisibleEntryIds(branch, projection), entries: projection.entries });
-			}
+			if (params.action !== "compact") return executeHistory({ ...params, action: params.action }, signal, ctx);
 			for (const [name, value] of Object.entries(params)) {
 				if (name !== "action" && value !== undefined) throw new Error(`\`${name}\` is not valid for compact.`);
 			}

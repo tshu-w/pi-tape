@@ -2,8 +2,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { getAgentDir, truncateHead, formatSize, type ExtensionContext, type SessionProjection, type TruncationResult } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, getAgentDir, truncateHead, formatSize, type ExtensionContext, type SessionProjection, type TruncationResult } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
+import { legacyVisibleEntryIds } from "./legacy.js";
 
 const KINDS = ["message", "tool_result", "tool_call", "compaction", "branch_summary", "custom"] as const;
 const SCOPES = ["branch", "session", "cwd", "all"] as const;
@@ -243,7 +244,7 @@ function neighbors(entries: any[], target: any, leafId: string | undefined, arou
 	return [...before, target, ...after];
 }
 
-export async function executeHistory(params: HistoryParams, signal: AbortSignal | undefined, ctx: ExtensionContext, exclusions: HistoryExclusions) {
+export async function executeHistory(params: HistoryParams, signal: AbortSignal | undefined, ctx: ExtensionContext, exclusions?: HistoryExclusions) {
 	aborted(signal);
 	if (params.sessionFile !== undefined) {
 		const file = params.sessionFile.replace(/^@/, "");
@@ -269,6 +270,11 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 		if (!SCOPES.includes(scope)) throw new Error("`scope` must be branch, session, cwd, or all.");
 		const offset = integer(params.offset, "offset", 0, 0);
 		const limit = integer(params.limit, "limit", 1, 10);
+		if (!exclusions) {
+			const branch = manager.getBranch();
+			const projection = buildSessionProjection(branch);
+			exclusions = { entryIds: legacyVisibleEntryIds(branch, projection), entries: projection.entries };
+		}
 		const recordKey = (item: Item) => JSON.stringify([item.kind, item.toolName, item.text]);
 		const excludedRecords = new Map<string, Set<string>>();
 		for (const { sourceEntry, messages } of exclusions.entries) {

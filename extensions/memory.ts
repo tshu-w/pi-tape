@@ -139,11 +139,12 @@ export function createMemory(pi: ExtensionAPI) {
 
 		context(messages: ContextWithSystemEvent["messages"], ctx: ExtensionContext): ContextWithSystemEvent["messages"] {
 			if (messages.length === 0) return messages;
-			const { branch, boundary, base } = state(ctx);
+			const { branch, boundary, base, snapshots } = state(ctx);
 			const result = messages.slice();
 			if (result[0]?.role === "system") {
 				result[0] = { ...result[0], sections: { ...result[0].sections, memory: base.section } };
 			}
+			if (!snapshots.some(data => data.kind === "update")) return appendUpdate(result, ctx);
 			const insertions: Array<{ at: number; message: ContextWithSystemEvent["messages"][number] }> = [];
 			let cursor = 1;
 			for (const projected of buildSessionProjection(branch).entries) {
@@ -153,8 +154,11 @@ export function createMemory(pi: ExtensionAPI) {
 				}
 				for (const message of projected.messages) {
 					const encoded = JSON.stringify(message);
-					const found = messages.findIndex((candidate, index) => index >= cursor && JSON.stringify(candidate) === encoded);
-					if (found >= 0) cursor = found + 1;
+					for (let index = cursor; index < messages.length; index++) {
+						if (JSON.stringify(messages[index]) !== encoded) continue;
+						cursor = index + 1;
+						break;
+					}
 				}
 			}
 			for (const insertion of insertions.reverse()) result.splice(insertion.at, 0, insertion.message);

@@ -83,6 +83,43 @@ test("each request sees index changes at the tail while its entire cached prefix
 	assert.deepEqual(f.request(), next, "request reconstruction is repeatable");
 });
 
+test("memory replay matches the first duplicate after the cursor and skips missing messages", () => {
+	const f = begin();
+	const base = f.before();
+	const duplicate = textMessage("user", "duplicate", 2);
+	const matched = textMessage("user", "matched", 3);
+	const transient = textMessage("user", "transient", 4);
+	const tail = textMessage("user", "tail", 5);
+	const update = (section, timestamp) => f.manager.appendCustomEntry("tape-memory", { boundary: null, kind: "update", role: "user", section, timestamp });
+	f.manager.appendMessage(matched);
+	f.manager.appendMessage(textMessage("user", "missing", 6));
+	update("previous memory", 7);
+	f.manager.appendMessage(duplicate);
+	update("intermediate memory", 8);
+	update(base, 9);
+	f.manager.appendMessage(tail);
+	const [system, task] = f.manager.buildSessionProjection().messages;
+	const messages = [system, task, duplicate, matched, transient, { ...duplicate }, tail];
+	assert.deepEqual(f.memory.context(messages, f.ctx), [
+		system, task, duplicate, matched, { role: "user", content: "previous memory", timestamp: 7 }, transient, duplicate,
+		{ role: "user", content: "intermediate memory", timestamp: 8 }, { role: "user", content: base, timestamp: 9 }, tail,
+	]);
+});
+
+test("memory replay does not serialize a transient tail after the projected messages", () => {
+	const f = begin();
+	const kept = f.manager.appendMessage(textMessage("user", "recent", 2));
+	f.manager.appendCompaction("summary", kept, 1000);
+	const system = { role: "system", content: "SYS", sections: { memory: f.before() }, timestamp: 3 };
+	setIndex("- revised after compaction\n");
+	const context = () => [system, ...f.manager.buildSessionProjection().messages];
+	const withUpdate = f.memory.context(context(), f.ctx);
+	const next = textMessage("user", "next", 4);
+	f.manager.appendMessage(next);
+	const transient = { role: "custom", customType: "transient", content: "tail", display: false, details: { counter: 1n }, timestamp: 5 };
+	assert.deepEqual(f.memory.context([...context(), transient], f.ctx), [...withUpdate, next, transient]);
+});
+
 test("compaction reusing a context snapshot preserves transient prefix order and draft order", async () => {
 	setIndex("- initial\n");
 	const manager = SessionManager.inMemory("/work");
