@@ -14,12 +14,6 @@ childProcess.spawn = (command, args, options) => {
 	spawned.push({ command, args, options, listeners });
 	return { pid: 999999, on(event, listener) { listeners[event] = listener; }, unref() {} };
 };
-let beforeRename;
-const rename = fs.renameSync;
-fs.renameSync = (from, to) => {
-	beforeRename?.(from, to);
-	return rename(from, to);
-};
 let beforeUnlink;
 const unlink = fs.unlinkSync;
 fs.unlinkSync = (file) => {
@@ -281,42 +275,6 @@ test("lock mutex excludes concurrent acquisition, recovers after crash, and pres
 		delete process.env.PI_TAPE_DREAM;
 	}
 	assert.equal(fs.readFileSync(lock, "utf-8"), newLockContent);
-});
-
-test("a mutex that expires while staging retries with a new owner", async () => {
-	const hour = 60 * 60_000;
-	const now = Date.now() + 13 * hour;
-	const mutex = path.join(dreamDir, "lock.mutex");
-	writeSettings({ enabled: true, minMessages: 0 });
-	fs.writeFileSync(path.join(dreamDir, "state.json"), JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
-	const owners = [];
-	beforeRename = (from, to) => {
-		if (to !== mutex) return;
-		const [owner] = fs.readdirSync(from);
-		if (owners.length === 0) fs.utimesSync(path.join(from, owner), 1, 1);
-		owners.push(owner);
-	};
-	try {
-		assert.equal(await dream.maybeStartDream("tui", now), "started");
-	} finally {
-		beforeRename = undefined;
-	}
-	assert.equal(owners.length, 2);
-	assert.notEqual(owners[0], owners[1]);
-	assert.equal(fs.existsSync(mutex), false);
-});
-
-test("a legacy mutex file blocks acquisition until it expires", async () => {
-	const hour = 60 * 60_000;
-	const now = Date.now() + 15 * hour;
-	const mutex = path.join(dreamDir, "lock.mutex");
-	writeSettings({ enabled: true, minMessages: 0 });
-	fs.writeFileSync(path.join(dreamDir, "state.json"), JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
-	fs.writeFileSync(mutex, `${process.pid} legacy\n`);
-	assert.equal(await dream.maybeStartDream("tui", now), "locked");
-	fs.utimesSync(mutex, 1, 1);
-	assert.equal(await dream.maybeStartDream("tui", now + hour), "started");
-	assert.equal(fs.existsSync(mutex), false);
 });
 
 test("a second stale mutex reclaimer cannot evict the first winner", async () => {
