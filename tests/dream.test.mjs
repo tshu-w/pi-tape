@@ -98,7 +98,7 @@ test("a dream run edits only memory files and the next startup shows its diff on
 		fs.writeFileSync(index, "- new\n- see topic.md\n");
 		fs.writeFileSync(path.join(memory, "topic.md"), "details\n");
 		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "overloaded", content: [] }] }, ctx);
-		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "## Changes\n- MEMORY.md: merged\n## Suggestions\n- AGENTS.md: keep a shared rule to avoid repetition" }] }] }, ctx);
+		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "## Changes\n- MEMORY.md: merged\n## Suggestions\n- AGENTS.md: keep a shared rule to avoid repetition\n  - evidence: e1" }] }] }, ctx);
 		handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
 		handlers.session_shutdown({ type: "session_shutdown" }, ctx);
 	} finally {
@@ -114,13 +114,11 @@ test("a dream run edits only memory files and the next startup shows its diff on
 	handlers.session_start({ type: "session_start", reason: "startup" }, tui);
 	handlers.session_start({ type: "session_start", reason: "startup" }, tui);
 	assert.equal(appended.length, 1);
-	assert.equal(appended[0].data.summary, "MEMORY.md 1→2 lines · 1 other files");
-	assert.deepEqual(appended[0].data.files.map((file) => [file.label, file.reason]), [["MEMORY.md", "merged"], ["topic.md", undefined]]);
-	assert.deepEqual(appended[0].data.suggestions, ["AGENTS.md: keep a shared rule to avoid repetition"]);
+	assert.equal(appended[0].data.summary, "2 files changed · 1 suggestion");
 	initTheme("dark", false);
 	const theme = { bold: (text) => text, fg: (_color, text) => text };
-	const rendered = entryRenderers["tape-dream"](appended[0], { expanded: false }, theme).render(200).join("\n");
-	assert.ok(["MEMORY.md 1→2 lines", "Suggestions", "AGENTS.md: keep a shared rule", "MEMORY.md — merged", "- new"].every((text) => rendered.includes(text)), rendered);
+	const rendered = entryRenderers["tape-dream"](appended[0], { expanded: false }, theme).render(200).map((line) => line.trimEnd()).filter(Boolean);
+	assert.deepEqual(rendered, [` Dream: 2 files changed · 1 suggestion · report: ${appended[0].data.report}`]);
 	assert.equal(readState().lastRun.files, undefined);
 });
 
@@ -218,18 +216,13 @@ test("user-role text is never excluded by an agent-looking prefix", () => {
 	assert.match(input.text, /plain string assistant reply/);
 });
 
-test("no-change and failed notices retain the report link when collapsed", () => {
+test("no-change and failed notices are one line with the report link", () => {
 	const theme = { bold: (text) => text, fg: (_color, text) => text };
-	for (const data of [
-		{ summary: "No changes", files: [], report: "/report.md" },
-		{ summary: "", error: "failed request", files: [{ label: "MEMORY.md", diff: "+1 saved" }], report: "/report.md" },
+	for (const [data, line] of [
+		[{ summary: "No changes", report: "/report.md" }, " Dream: No changes · report: /report.md"],
+		[{ summary: "", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · report: /report.md"],
 	]) {
-		const rendered = entryRenderers["tape-dream"]({ data }, { expanded: false }, theme).render(200).join("\n");
-		assert.match(rendered, /Dream/);
-		assert.match(rendered, /report: \/report.md/);
-		assert.ok(rendered.includes(data.error ? "Failed: failed request" : "No changes"));
-		assert.ok(!rendered.includes("Suggestions"));
-		if (data.error) assert.match(rendered, /saved/);
+		assert.deepEqual(entryRenderers["tape-dream"]({ data }, { expanded: false }, theme).render(200).map((text) => text.trimEnd()).filter(Boolean), [line]);
 	}
 });
 

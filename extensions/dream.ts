@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-	generateDiffString, getAgentDir, renderDiff,
+	getAgentDir,
 	type AgentEndEvent, type AgentSettledEvent, type ExtensionAPI, type ExtensionContext, type ToolCallEvent, type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -46,16 +46,12 @@ interface FinishedDreamRun extends DreamRunBase {
 	error?: string;
 	files?: DreamFileChange[];
 	suggestions?: string[];
-	indexLinesBefore?: number;
-	indexLinesAfter?: number;
 }
 
 interface NoticedDreamRun extends DreamRunBase {
 	finishedAt: string;
 	noticed: true;
 	error?: string;
-	indexLinesBefore?: number;
-	indexLinesAfter?: number;
 }
 
 type DreamRun = RunningDreamRun | FinishedDreamRun | NoticedDreamRun;
@@ -70,15 +66,11 @@ interface DreamState {
 
 interface DreamFileChange {
 	label: string;
-	diff: string;
-	reason?: string;
 }
 
 interface DreamNotice {
 	summary: string;
 	error?: string;
-	files: Array<{ label: string; reason?: string; diff: string }>;
-	suggestions?: string[];
 	report?: string;
 }
 
@@ -141,7 +133,7 @@ export function readDreamSettings(): DreamSettings {
 function isDreamFileChange(value: unknown): value is DreamFileChange {
 	if (!value || typeof value !== "object") return false;
 	const file = value as Record<string, unknown>;
-	return typeof file.label === "string" && typeof file.diff === "string" && (file.reason === undefined || typeof file.reason === "string");
+	return typeof file.label === "string";
 }
 
 function parseDreamRun(value: unknown): DreamRun | undefined {
@@ -159,8 +151,6 @@ function parseDreamRun(value: unknown): DreamRun | undefined {
 		...base,
 		finishedAt: raw.finishedAt,
 		...(typeof raw.error === "string" ? { error: raw.error } : {}),
-		...(typeof raw.indexLinesBefore === "number" ? { indexLinesBefore: raw.indexLinesBefore } : {}),
-		...(typeof raw.indexLinesAfter === "number" ? { indexLinesAfter: raw.indexLinesAfter } : {}),
 	};
 	if (raw.noticed === true) return { ...common, noticed: true };
 	return {
@@ -497,24 +487,16 @@ export async function maybeStartDream(mode: string, now = Date.now(), onExit?: (
 	return "started";
 }
 
-function reasonFor(report: string, label: string): string | undefined {
-	for (const line of report.split("\n")) {
-		const match = line.match(/^\s*[-*]\s+`?([^`:]+)`?:\s*(.+)$/);
-		if (match && match[1].trim() === label) return match[2].trim();
-	}
-	return undefined;
-}
-
-function summarize(files: DreamFileChange[], before: number, after: number): string {
-	if (files.length === 0) return "No changes";
-	const others = files.filter((file) => file.label !== "MEMORY.md").length;
-	return `MEMORY.md ${before}→${after} lines · ${others} other files`;
+function summarize(files: number, suggestions: number): string {
+	const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+	return [files ? `${count(files, "file")} changed` : "No changes", ...(suggestions ? [count(suggestions, "suggestion")] : [])].join(" · ");
 }
 
 function suggestionsFor(report: string): string[] {
 	const section = report.match(/^## Suggestions\s*\n([\s\S]*?)(?=^## |$(?![\s\S]))/m)?.[1] ?? "";
-	return section.split("\n").filter((line) => /^\s*[-*]\s+/.test(line))
-		.map((line) => line.replace(/^\s*[-*]\s+/, "").trim());
+	// Top-level list items only: indented ones are a suggestion's details.
+	return section.split("\n").filter((line) => /^(?:[-*]|\d+[.)])\s+/.test(line))
+		.map((line) => line.replace(/^(?:[-*]|\d+[.)])\s+/, "").trim());
 }
 
 function processAlive(pid: number): boolean {
@@ -538,11 +520,9 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 	if (!run || run.noticed) return;
 	if (!run.finishedAt && (run.pid ? processAlive(run.pid) : lockIsFresh(now))) return;
 
-	const files = run.finishedAt ? (run.files ?? []) : [];
 	const notice: DreamNotice = {
-		summary: summarize(files, run.finishedAt ? (run.indexLinesBefore ?? 0) : 0, run.finishedAt ? (run.indexLinesAfter ?? 0) : 0),
-		files: files.map(({ label, reason, diff }) => ({ label, reason, diff })),
-		suggestions: run.finishedAt ? run.suggestions : undefined, report: reportPath(run.id),
+		summary: run.finishedAt ? summarize(run.files?.length ?? 0, run.suggestions?.length ?? 0) : "",
+		report: reportPath(run.id),
 	};
 	if (!run.finishedAt) {
 		notice.error = reportTail(run.id) ?? "the dream process exited without a result";
@@ -559,22 +539,14 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 		noticed: true,
 		finishedAt: current.finishedAt ?? new Date(now).toISOString(),
 		error: notice.error,
-		...(current.finishedAt ? { indexLinesBefore: current.indexLinesBefore, indexLinesAfter: current.indexLinesAfter } : {}),
 	}));
 }
 
 export function registerDreamRenderer(pi: ExtensionAPI): void {
 	pi.registerEntryRenderer?.(ENTRY_TYPE, (entry, _options, theme) => {
 		const data = entry.data as DreamNotice;
-		const lines = [theme.fg("dim", "────────"), theme.bold("Dream"), "",
-			data.error ? theme.fg("error", `Failed: ${data.error}`) : data.summary];
-		for (const file of data.files) {
-			lines.push("", `${file.label}${file.reason ? ` — ${file.reason}` : ""}`, renderDiff(file.diff));
-		}
-		if (data.suggestions?.length) lines.push("", theme.bold("Suggestions"), ...data.suggestions.map((line) => `- ${line}`));
-		if (data.report) lines.push("", theme.fg("dim", `report: ${data.report}`));
-		lines.push(theme.fg("dim", "────────"));
-		return new Text(lines.join("\n"), 1, 0);
+		const parts = [data.error ? theme.fg("error", `Failed: ${data.error.replace(/\s*\n\s*/g, " ")}`) : data.summary, ...(data.report ? [`report: ${data.report}`] : [])];
+		return new Text(`${theme.bold("Dream")}: ${parts.join(" · ")}`, 1, 0);
 	});
 }
 
@@ -583,7 +555,6 @@ let activeRun: {
 	since: string;
 	startedAt: string;
 	inputDir: string;
-	indexLinesBefore: number;
 	report?: string;
 	error?: string;
 	/** Set once the agent run has settled, after any automatic retries. */
@@ -636,17 +607,12 @@ function readOptional(file: string): string | null {
 	}
 }
 
-function lineCount(content: string | null): number {
-	if (!content) return 0;
-	return content.split("\n").length - (content.endsWith("\n") ? 1 : 0);
-}
-
 export function dreamSessionStart(): void {
 	if (!process.env[DREAM_ENV]) return;
 	const run = readState().lastRun;
 	if (!run || run.finishedAt) return;
 	const inputDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tape-dream-"));
-	activeRun = { id: run.id, since: run.since, startedAt: run.startedAt, inputDir, indexLinesBefore: lineCount(readOptional(path.join(memoryDir(), "MEMORY.md"))), originals: new Map() };
+	activeRun = { id: run.id, since: run.since, startedAt: run.startedAt, inputDir, originals: new Map() };
 	fs.writeFileSync(path.join(inputDir, "input.md"), buildDreamInput(Date.parse(run.since), Date.parse(run.startedAt)).text);
 }
 
@@ -718,11 +684,7 @@ export function dreamSessionShutdown(): void {
 			fs.rmSync(path.join(backupDir(run.id), original.label), { force: true });
 			continue;
 		}
-		files.push({
-			label: original.label,
-			diff: generateDiffString(original.content ?? "", current ?? "").diff,
-			reason: reasonFor(run.report ?? "", original.label),
-		});
+		files.push({ label: original.label });
 	}
 	if (![...run.originals.values()].some((original) => original.content !== null && files.some((file) => file.label === original.label))) {
 		fs.rmSync(backupDir(run.id), { recursive: true, force: true });
@@ -737,8 +699,6 @@ export function dreamSessionShutdown(): void {
 			pid: current.pid,
 			finishedAt,
 			error: run.error,
-			indexLinesBefore: run.indexLinesBefore,
-			indexLinesAfter: lineCount(readOptional(path.join(memoryDir(), "MEMORY.md"))),
 		};
 		return current.noticed
 			? { ...common, noticed: true }

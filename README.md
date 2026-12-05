@@ -40,7 +40,7 @@ Dream reviews memory against past sessions and consolidates it in the background
 
 Dream runs when both conditions are met: `minHours` since the last run started, and `minMessages` user messages since the last successful run. `model` selects a provider/modelId. `null` uses Pi's default model.
 
-The notice shows memory changes and suggestions for other files, such as `AGENTS.md` and skills. Dream stores reports and backups in `<agent-dir>/tape/dream/`. The prompt is [`extensions/dream.md`](extensions/dream.md).
+The notice is one line: how many memory files changed (or `No changes`), how many suggestions for other files such as `AGENTS.md` and skills the report has, if any, and the report's path; a failed run shows its error instead of the counts. Dream stores reports and backups in `<agent-dir>/tape/dream/`. The prompt is [`extensions/dream.md`](extensions/dream.md).
 
 See the [specification](docs/SPEC.md) for the full behavior and configuration.
 

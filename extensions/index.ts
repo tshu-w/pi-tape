@@ -103,7 +103,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Compact context and search history",
 		promptGuidelines: [
 			"Use tape(action='compact') when a piece of work is finished or its details no longer need to stay in context.",
-			"Use tape(action='search', query=...) to find what the summary leaves out.",
+			"Use tape(action='search', query=...) to find what memory and the summary leave out.",
 		],
 		parameters: tapeParameters,
 		renderCall(args, theme, context) {

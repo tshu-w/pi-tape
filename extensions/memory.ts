@@ -176,7 +176,9 @@ export function createMemory(pi: ExtensionAPI) {
 			const size = readIndex();
 			if (size.lines < MAX_LINES * 0.9 && size.bytes < MAX_BYTES * 0.9) return;
 			const notice = `[MEMORY.md is at ${size.lines}/100 lines, ${(size.bytes / 1024).toFixed(1)}KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]`;
-			return { content: [...event.content, { type: "text", text: notice }] };
+			// As Pi's notices: after a blank line, in the result's text.
+			const last = event.content.findLastIndex((part) => part.type === "text");
+			return { content: event.content.map((part, i) => i === last && part.type === "text" ? { ...part, text: `${part.text}\n\n${notice}` } : part) };
 		},
 	};
 }

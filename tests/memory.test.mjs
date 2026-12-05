@@ -242,11 +242,11 @@ test("successful writes and edits at 90% of either cap append the exact notice",
 	setIndex(Array.from({ length: 89 }, () => "fact").join("\n"));
 	assert.equal(result("write"), undefined);
 	setIndex(Array.from({ length: 90 }, () => "fact").join("\n"));
-	assert.equal(result("edit").content[1].text, "[MEMORY.md is at 90/100 lines, 0.4KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]");
-	assert.equal(result("edit", `@${index}`).content[1].text, "[MEMORY.md is at 90/100 lines, 0.4KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]");
+	assert.equal(result("edit").content[0].text, "ok\n\n[MEMORY.md is at 90/100 lines, 0.4KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]");
+	assert.equal(result("edit", `@${index}`).content[0].text, "ok\n\n[MEMORY.md is at 90/100 lines, 0.4KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]");
 	assert.equal(result("write", index, true), undefined);
 	setIndex("x".repeat(9216));
-	assert.match(result("write").content[1].text, /1\/100 lines, 9\.0KB\/10KB/);
+	assert.match(result("write").content[0].text, /^ok\n\n\[MEMORY.md is at 1\/100 lines, 9\.0KB\/10KB/);
 	const topic = path.join(path.dirname(index), "topic.md");
 	fs.writeFileSync(topic, "topic");
 	assert.equal(result("write", topic), undefined);

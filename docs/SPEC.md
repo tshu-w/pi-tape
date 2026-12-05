@@ -68,7 +68,7 @@ Compact context and search history
 #### `promptGuidelines`
 
 - Use tape(action='compact') when a piece of work is finished or its details no longer need to stay in context.
-- Use tape(action='search', query=...) to find what the summary leaves out.
+- Use tape(action='search', query=...) to find what memory and the summary leave out.
 
 #### `parameters`
 
@@ -175,7 +175,7 @@ pi-tape loads only the first 100 lines or 10 KB of `MEMORY.md`. Past that cap, t
 [MEMORY.md is cut at 100 lines/10KB; the rest is not loaded. Move details to other files.]
 ```
 
-pi-tape reads `MEMORY.md` for each request. A change reaches context as an update at the end, and moves into the system prompt at the next compaction. A write or edit that leaves `MEMORY.md` at 90% or more of either limit ends with:
+pi-tape reads `MEMORY.md` for each request. A change reaches context as an update at the end, and moves into the system prompt at the next compaction. A write or edit that leaves `MEMORY.md` at 90% or more of either limit ends its result text with a blank line and:
 
 ```text
 [MEMORY.md is at <lines>/100 lines, <size>/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]
@@ -201,9 +201,7 @@ Edit only the memory directory. Keep memory true, current, and small. Use absolu
 <input> lists, from <since> to <until>, each session's latest summary, the user's messages, and the entries after that summary, each with its entryId and sessionFile. The user's messages are the ground truth to check memory against.
 
 Write the report in the user's language, with these sections:
-- `## Read`: the number of summaries, messages, and entries read.
 - `## Changes`: one line per changed file, `- <file>: <reason>`, with <file> relative to the memory directory; then each change with before → after and the evidence entryIds. Write `No changes` if there are none.
-- `## Verified`: one line per memory you checked, `- "<excerpt>": confirmed | updated | refuted | no evidence`, with the evidence entryIds.
 - `## Suggestions`: changes to AGENTS.md, skills, or other files that you did not make, with evidence.
 ```
 
@@ -235,22 +233,10 @@ Invalid settings produce a startup warning. An invalid `compactAt` disables the 
 
 A compaction shows as Pi's compaction message; expanded, it shows the summary. Pi shows its compaction indicator for its own triggers and `/compact`. For a compaction at the end of a turn, the working indicator reads `Compacting context... (<interrupt key> to cancel)`, as Pi's does. Pressing the configured interrupt key cancels the compaction. A failed compaction shows its error.
 
-The Dream notice is an entry outside the model's context, always expanded:
+The Dream notice is a one-line entry outside the model's context:
 
 ```text
-────────
-Dream
-
-<summary>
-
-<file> — <reason>
-<diff>
-
-Suggestions
-- <file>: <suggestion and reason>
-
-report: <path>
-────────
+Dream: <summary> · report: <path>
 ```
 
-`Dream` and `Suggestions` are bold. `<summary>` is `MEMORY.md <before>→<after> lines · <count> other files`, or `No changes`. Each suggestion names the file and briefly explains the proposed change and why; its evidence stays in the report. The Suggestions section is omitted when there are none. A failed run shows `Failed: <error>` as its summary.
+`Dream` is bold. `<summary>` is `<n> files changed`, or `No changes`, then ` · <n> suggestions` when the report suggests changes to other files; a count of one is singular, as in `1 file changed · 1 suggestion`. A failed run shows `Failed: <error>` as its summary.
