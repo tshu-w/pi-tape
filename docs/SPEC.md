@@ -192,7 +192,7 @@ Dream reads entries recorded since the last successful run started, oldest first
 
 Dream edits only the memory directory and backs up each file before its first edit. Changes proposed for other files go into the report as suggestions. Dream's final answer is saved as the report. The first interactive session that goes idle after the run shows the notice (§7). Only a run whose agent finishes without error counts as successful.
 
-Dream stores reports and backups for the last 10 runs in `<agent-dir>/tape/dream/`. A lock prevents a second run from starting; Dream ignores locks older than two hours.
+Dream stores reports and backups for the last 30 runs in `<agent-dir>/tape/dream/`. A lock prevents a second run from starting; Dream ignores locks older than two hours.
 
 ```text
 Memory maintenance, run unattended: no one will answer questions, and your final answer is saved as the report.

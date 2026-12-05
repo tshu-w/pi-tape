@@ -17,7 +17,7 @@ const CHECK_INTERVAL_MS = HOUR_MS;
 const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
 const LOCK_MUTEX_STALE_MS = 10_000;
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-const RUNS_KEPT = 10;
+const RUNS_KEPT = 30;
 const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DREAM_REQUEST = "Run the tape dream now.";
 
