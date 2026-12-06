@@ -190,7 +190,7 @@ Dream reads entries recorded since the last successful run started, oldest first
 - Every user message in full.
 - After that summary, assistant text up to 600 bytes and one line per tool call.
 
-Dream edits only the memory directory and backs up each file before its first edit. Changes proposed for other files go into the report as suggestions. Dream's final answer is saved as the report. The first interactive session that goes idle after the run shows the notice (§7). Only a run whose agent finishes without error counts as successful.
+Dream uses only `read`, `write`, `edit`, and `tape`, edits only the memory directory, and backs up each file before its first edit. Changes proposed for other files go into the report as suggestions. Dream's final answer is saved as the report. A run stops after 50 tool rounds and fails with `the run ended turn_limit`. A failed run's report starts with `Failed: <error>`. The first interactive session that goes idle after the run shows the notice (§7). Only a run whose agent finishes without error counts as successful.
 
 Dream stores reports and backups for the last 30 runs in `<agent-dir>/tape/dream/`. A lock prevents a second run from starting; Dream ignores locks older than two hours.
 

@@ -13,7 +13,7 @@ import { keptEntryId, nativeSettings, summarize } from "./compaction.js";
 import { createMemory } from "./memory.js";
 import {
 	DREAM_ENV, dreamAgentEnd, dreamAgentSettled, dreamPromptSection, dreamSessionShutdown,
-	dreamSessionStart, dreamToolCall, getDreamSettingsWarnings, maybeStartDream, registerDreamRenderer, showDreamNotice,
+	dreamSessionStart, dreamToolCall, dreamTurnEnd, getDreamSettingsWarnings, maybeStartDream, registerDreamRenderer, showDreamNotice,
 } from "./dream.js";
 
 export { prepareProjectedAnchorCompaction } from "./legacy.js";
@@ -174,6 +174,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", async (event, ctx) => {
+		dreamTurnEnd(event, ctx);
 		const explicit = requested;
 		requested = false;
 		if (event.entries.some(entry => entry.type === "compaction")) { clearFallback(); return; }

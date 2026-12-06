@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	getAgentDir,
-	type AgentEndEvent, type AgentSettledEvent, type ExtensionAPI, type ExtensionContext, type ToolCallEvent, type ToolCallEventResult,
+	type AgentEndEvent, type AgentSettledEvent, type ExtensionAPI, type ExtensionContext, type ToolCallEvent, type ToolCallEventResult, type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 
@@ -18,6 +18,7 @@ const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
 const LOCK_MUTEX_STALE_MS = 10_000;
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const RUNS_KEPT = 30;
+const MAX_TURNS = 50;
 const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DREAM_REQUEST = "Run the tape dream now.";
 
@@ -559,6 +560,9 @@ let activeRun: {
 	error?: string;
 	/** Set once the agent run has settled, after any automatic retries. */
 	settled?: boolean;
+	/** Tool rounds so far; the run stops at MAX_TURNS. */
+	turns: number;
+	turnLimit?: boolean;
 	originals: Map<string, { label: string; content: string | null }>;
 } | null = null;
 
@@ -612,7 +616,7 @@ export function dreamSessionStart(): void {
 	const run = readState().lastRun;
 	if (!run || run.finishedAt) return;
 	const inputDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tape-dream-"));
-	activeRun = { id: run.id, since: run.since, startedAt: run.startedAt, inputDir, originals: new Map() };
+	activeRun = { id: run.id, since: run.since, startedAt: run.startedAt, inputDir, turns: 0, originals: new Map() };
 	fs.writeFileSync(path.join(inputDir, "input.md"), buildDreamInput(Date.parse(run.since), Date.parse(run.startedAt)).text);
 }
 
@@ -666,6 +670,14 @@ export function dreamAgentEnd(event: AgentEndEvent): void {
 		? last.errorMessage || `model run ${last.stopReason}`
 		: undefined;
 	activeRun.report = (last?.content ?? []).filter((part) => part?.type === "text").map((part) => part.text).join("\n");
+	if (activeRun.turnLimit) activeRun.error = "the run ended turn_limit";
+}
+
+// As pi-domo's Dream: a tool round that reaches the limit ends the run as failed.
+export function dreamTurnEnd(event: TurnEndEvent, ctx: ExtensionContext): void {
+	if (!activeRun || !event.toolResults.length || ++activeRun.turns < MAX_TURNS) return;
+	activeRun.turnLimit = true;
+	ctx.abort();
 }
 
 export function dreamAgentSettled(event: AgentSettledEvent): void {
@@ -676,7 +688,9 @@ export function dreamSessionShutdown(): void {
 	if (!activeRun) return;
 	const run = activeRun;
 	activeRun = null;
-	if (!run.settled) run.error = "the dream run was interrupted";
+	if (!run.settled && !run.turnLimit) run.error = "the dream run was interrupted";
+	// As pi-domo's: a failed run's report starts with its error.
+	if (run.error) fs.writeFileSync(reportPath(run.id), `Failed: ${run.error}\n\n${readOptional(reportPath(run.id)) ?? ""}`);
 	const files: DreamFileChange[] = [];
 	for (const [target, original] of run.originals) {
 		const current = readOptional(target);

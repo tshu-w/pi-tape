@@ -38,7 +38,7 @@ Dream reviews memory against past sessions and consolidates it in the background
 "pi-tape": { "dream": { "enabled": true, "minHours": 24, "minMessages": 30, "model": null } }
 ```
 
-Dream runs when both conditions are met: `minHours` since the last run started, and `minMessages` user messages since the last successful run. `model` selects a provider/modelId. `null` uses Pi's default model.
+Dream runs when both conditions are met: `minHours` since the last run started, and `minMessages` user messages since the last successful run. `model` selects a provider/modelId. `null` uses Pi's default model. A run uses only file and `tape` tools and stops as failed after 50 tool rounds.
 
 The notice is one line: how many memory files changed (or `No changes`), how many suggestions for other files such as `AGENTS.md` and skills the report has, if any, and the report's path; a failed run shows its error instead of the counts. Dream stores reports and backups in `<agent-dir>/tape/dream/`. The prompt is [`extensions/dream.md`](extensions/dream.md).
 

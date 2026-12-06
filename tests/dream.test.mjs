@@ -144,6 +144,34 @@ test("a dream run shut down before settling or after an aborted settle fails as 
 	}
 });
 
+test("a dream run that reaches 50 tool rounds stops and fails with the turn limit", async () => {
+	const statePath = path.join(dreamDir, "state.json");
+	const { lastSuccess } = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	fs.writeFileSync(statePath, JSON.stringify({ lastSuccess, lastRun: { id: "limited", since: lastSuccess, startedAt: iso(Date.now()), noticed: false } }));
+	fs.writeFileSync(path.join(dreamDir, "limited.md"), "partial report\n");
+	let aborts = 0;
+	const ctx = { cwd: agentDir, abort: () => aborts++ };
+	const round = { type: "turn_end", entries: [], toolResults: [{ role: "toolResult" }] };
+	process.env.PI_TAPE_DREAM = "1";
+	try {
+		handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
+		handlers.turn_end({ type: "turn_end", entries: [], toolResults: [] }, ctx);
+		for (let i = 0; i < 49; i++) handlers.turn_end(round, ctx);
+		assert.equal(aborts, 0);
+		handlers.turn_end(round, ctx);
+		assert.equal(aborts, 1);
+		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted", content: [] }] }, ctx);
+		await handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
+		handlers.session_shutdown({ type: "session_shutdown" }, ctx);
+	} finally {
+		delete process.env.PI_TAPE_DREAM;
+	}
+	const state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	assert.equal(state.lastSuccess, lastSuccess);
+	assert.equal(state.lastRun.error, "the run ended turn_limit");
+	assert.equal(fs.readFileSync(path.join(dreamDir, "limited.md"), "utf-8"), "Failed: the run ended turn_limit\n\npartial report\n");
+});
+
 test("dream input keeps latest summaries, all user messages, and later assistant entries", () => {
 	const since = Date.parse("2026-01-01T00:00:00Z");
 	const until = since + 1_000_000;
