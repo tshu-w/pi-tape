@@ -8,7 +8,7 @@
 	"type": "module",
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json",
-		"test": "npm run typecheck && node --test tests/*.test.mjs"
+		"test": "npm run typecheck && node tests/run.mjs --test tests/*.test.mjs"
 	},
 	"pi": {
 		"extensions": ["./extensions"]
