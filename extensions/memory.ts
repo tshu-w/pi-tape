@@ -8,11 +8,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 const ENTRY_TYPE = "tape-memory";
-const MAX_LINES = 100;
-const MAX_BYTES = 10 * 1024;
+export const MAX_LINES = 100;
+export const MAX_BYTES = 10 * 1024;
+export const INDEX = "MEMORY.md";
 const CUT_NOTICE = "[MEMORY.md is cut at 100 lines/10KB; the rest is not loaded. Move details to other files.]";
 const INSTRUCTIONS = [
-	"Memory from past sessions: what you learned and should know without searching for it, such as the user's preferences and corrections, lasting facts and decisions, and where things live. It is shared by sessions in every project and on every machine.",
+	"Memory from past sessions: what you learned and should know without searching for it, such as the user's preferences and corrections, lasting facts and decisions, and where things live. It is shared by all sessions, in every project and environment.",
 	"Read a file in the memory directory when its index line matches the task. Update memory when you learn something worth keeping.",
 	"AGENTS.md takes precedence over memory.",
 ].join("\n");
@@ -34,8 +35,22 @@ type UpdateSnapshot = {
 
 type Snapshot = BaseSnapshot | UpdateSnapshot;
 
+export const memoryDir = () => path.join(getAgentDir(), "tape", "memory");
+
 function indexPath(): string {
-	return path.join(getAgentDir(), "tape", "memory", "MEMORY.md");
+	return path.join(memoryDir(), INDEX);
+}
+
+export function size(content: string) {
+	return { lines: content ? content.split("\n").length - (content.endsWith("\n") ? 1 : 0) : 0, bytes: Buffer.byteLength(content) };
+}
+
+export const usage = ({ lines, bytes }: { lines: number; bytes: number }) => `${lines}/${MAX_LINES} lines, ${(bytes / 1024).toFixed(1)}KB/10KB`;
+
+/** A notice for `MEMORY.md` near its limits. */
+export function nearLimit(): string | undefined {
+	const { lines, bytes } = readIndex();
+	if (lines >= MAX_LINES * 0.9 || bytes >= MAX_BYTES * 0.9) return `[${INDEX} is at ${usage({ lines, bytes })}. Tidy it: move details to other files.]`;
 }
 
 function readIndex(): { section: string; lines: number; bytes: number } {
@@ -58,7 +73,8 @@ function readIndex(): { section: string; lines: number; bytes: number } {
 	}
 	if (lines > MAX_LINES || bytes > MAX_BYTES) retained = `${retained}\n${CUT_NOTICE}`;
 	return {
-		section: `${INSTRUCTIONS}\n\n<memory path="${path.dirname(indexPath())}">\n${retained}\n</memory>`,
+		// The path relative to the memory directory, which only the `memory` tool reads and writes.
+		section: `${INSTRUCTIONS}\n\n<memory path="${INDEX}">\n${retained.trimEnd()}\n</memory>`,
 		lines, bytes,
 	};
 }
@@ -173,9 +189,8 @@ export function createMemory(pi: ExtensionAPI) {
 			let index: string;
 			try { index = fs.realpathSync(indexPath()); } catch { return; }
 			if (target !== index) return;
-			const size = readIndex();
-			if (size.lines < MAX_LINES * 0.9 && size.bytes < MAX_BYTES * 0.9) return;
-			const notice = `[MEMORY.md is at ${size.lines}/100 lines, ${(size.bytes / 1024).toFixed(1)}KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]`;
+			const notice = nearLimit();
+			if (!notice) return;
 			// As Pi's notices: after a blank line, in the result's text.
 			const last = event.content.findLastIndex((part) => part.type === "text");
 			return { content: event.content.map((part, i) => i === last && part.type === "text" ? { ...part, text: `${part.text}\n\n${notice}` } : part) };

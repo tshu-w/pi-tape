@@ -11,6 +11,7 @@ import { executeHistory, historyParameterProperties, stringEnum, type TapeToolDe
 import { legacyContext, legacyVisibleEntryIds, prepareProjectedAnchorCompaction } from "./legacy.js";
 import { keptEntryId, nativeSettings, summarize } from "./compaction.js";
 import { createMemory } from "./memory.js";
+import { registerMemoryTool } from "./memory-tool.js";
 import {
 	DREAM_ENV, dreamAgentEnd, dreamAgentSettled, dreamPromptSection, dreamSessionShutdown,
 	dreamSessionStart, dreamToolCall, dreamTurnEnd, getDreamSettingsWarnings, maybeStartDream, registerDreamRenderer, showDreamNotice,
@@ -37,6 +38,7 @@ function compactSetting(): { compactAt?: number; warning?: string } {
 
 export default function (pi: ExtensionAPI) {
 	const memory = createMemory(pi);
+	registerMemoryTool(pi);
 	let requested = false;
 	type RequestSnapshot = { messages: ContextWithSystemEvent["messages"]; entryIds: Set<string> };
 	let requestSnapshot: RequestSnapshot | undefined;

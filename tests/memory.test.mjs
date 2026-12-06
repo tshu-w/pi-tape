@@ -43,11 +43,11 @@ test("the exact memory instructions use an empty index when MEMORY.md is absent"
 	const f = fixture();
 	const section = f.before();
 	assert.equal(section, [
-		"Memory from past sessions: what you learned and should know without searching for it, such as the user's preferences and corrections, lasting facts and decisions, and where things live. It is shared by sessions in every project and on every machine.",
+		"Memory from past sessions: what you learned and should know without searching for it, such as the user's preferences and corrections, lasting facts and decisions, and where things live. It is shared by all sessions, in every project and environment.",
 		"Read a file in the memory directory when its index line matches the task. Update memory when you learn something worth keeping.",
 		"AGENTS.md takes precedence over memory.",
 		"",
-		`<memory path="${path.dirname(index)}">`, "", "</memory>",
+		`<memory path="MEMORY.md">`, "", "</memory>",
 	].join("\n"));
 });
 
@@ -64,7 +64,7 @@ test("the index caps at 100 lines or 10KB without changing the file", () => {
 		assert.equal(fs.readFileSync(index, "utf-8"), content);
 	}
 	setIndex("\n\n- leading blank lines\n");
-	assert.equal(body(fixture().before()), "\n\n- leading blank lines\n");
+	assert.equal(body(fixture().before()), "\n\n- leading blank lines");
 });
 
 test("each request sees index changes at the tail while its entire cached prefix stays stable", () => {
@@ -242,8 +242,8 @@ test("successful writes and edits at 90% of either cap append the exact notice",
 	setIndex(Array.from({ length: 89 }, () => "fact").join("\n"));
 	assert.equal(result("write"), undefined);
 	setIndex(Array.from({ length: 90 }, () => "fact").join("\n"));
-	assert.equal(result("edit").content[0].text, "ok\n\n[MEMORY.md is at 90/100 lines, 0.4KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]");
-	assert.equal(result("edit", `@${index}`).content[0].text, "ok\n\n[MEMORY.md is at 90/100 lines, 0.4KB/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]");
+	assert.equal(result("edit").content[0].text, "ok\n\n[MEMORY.md is at 90/100 lines, 0.4KB/10KB. Tidy it: move details to other files.]");
+	assert.equal(result("edit", `@${index}`).content[0].text, "ok\n\n[MEMORY.md is at 90/100 lines, 0.4KB/10KB. Tidy it: move details to other files.]");
 	assert.equal(result("write", index, true), undefined);
 	setIndex("x".repeat(9216));
 	assert.match(result("write").content[0].text, /^ok\n\n\[MEMORY.md is at 1\/100 lines, 9\.0KB\/10KB/);

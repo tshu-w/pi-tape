@@ -28,7 +28,7 @@ Pi's compaction and retry settings also apply.
 
 ## Memory
 
-pi-tape stores memory in `<agent-dir>/tape/memory/`. `MEMORY.md` is the index loaded into every session. Other files contain details that the model reads when needed. The model maintains these files with ordinary file tools during its work.
+pi-tape stores memory in `<agent-dir>/tape/memory/`. `MEMORY.md` is the index loaded into every session. Other files contain details that the model reads when needed. The model reads and maintains these files with the `memory` tool, which works on this machine even when [pi-exec](https://github.com/tshu-w/pi-exec) runs other tools elsewhere.
 
 ### Dream
 

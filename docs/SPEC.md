@@ -155,17 +155,17 @@ A cancelled call fails with Pi's `Operation aborted`. Invalid parameters fail wi
 
 ## 4. Memory
 
-Memory is knowledge the agent gains from past sessions and keeps at hand for future ones. pi-tape stores memory in `<agent-dir>/tape/memory/`. `MEMORY.md` is the index loaded into every session as the system prompt's `memory` section, and other files in that directory contain details read when needed. The model maintains these files with ordinary file tools. Without `MEMORY.md`, the index is empty.
+Memory is knowledge the agent gains from past sessions and keeps at hand for future ones. pi-tape stores memory in `<agent-dir>/tape/memory/`. `MEMORY.md` is the index loaded into every session as the system prompt's `memory` section, and other files in that directory contain details read when needed. The model reads and maintains these files with the `memory` tool, which works on this machine even when pi-exec runs other tools elsewhere. Without `MEMORY.md`, the index is empty.
 
 The `memory` section:
 
 ```text
-Memory from past sessions: what you learned and should know without searching for it, such as the user's preferences and corrections, lasting facts and decisions, and where things live. It is shared by sessions in every project and on every machine.
+Memory from past sessions: what you learned and should know without searching for it, such as the user's preferences and corrections, lasting facts and decisions, and where things live. It is shared by all sessions, in every project and environment.
 Read a file in the memory directory when its index line matches the task. Update memory when you learn something worth keeping.
 AGENTS.md takes precedence over memory.
 
-<memory path="<path>">
-<MEMORY.md>
+<memory path="MEMORY.md">
+<MEMORY.md, without trailing blank lines>
 </memory>
 ```
 
@@ -178,8 +178,34 @@ pi-tape loads only the first 100 lines or 10 KB of `MEMORY.md`. Past that cap, t
 pi-tape reads `MEMORY.md` for each request. A change reaches context as an update at the end, and moves into the system prompt at the next compaction. A write or edit that leaves `MEMORY.md` at 90% or more of either limit ends its result text with a blank line and:
 
 ```text
-[MEMORY.md is at <lines>/100 lines, <size>/10KB; lines past the cap are not loaded. Tidy the index: move details to other files.]
+[MEMORY.md is at <lines>/100 lines, <size>/10KB. Tidy it: move details to other files.]
 ```
+
+### `memory`
+
+#### `description`
+
+Read and update memory files. `list` lists them; `read` reads one; `write` creates or overwrites one; `edit` replaces exact text in one.
+
+#### `promptSnippet`
+
+Read and update memory files
+
+#### `parameters`
+
+- `action`: Action to perform: `list`, `read`, `write`, or `edit`.
+- `path`: Path to the file for read, write, and edit, relative to the memory directory
+- `offset`, `limit`: as in Pi's `read`, for `read`.
+- `content`: as in Pi's `write`, for `write`.
+- `edits`: as in Pi's `edit`, for `edit`.
+
+A parameter given for another action fails with ``` `<name>` is only valid for <actions>. ```, and a missing one with ``` `<name>` is required for <action>. ```
+
+#### Results
+
+`list` gives one line per file, `<path>  <lines> lines  <size>  YYYY-MM-DD HH:MM`, or `No memory files.` `read`, `write`, and `edit` give Pi's results for the file, but a first line too long to read points to the next line (`Use offset=<n> to continue.`) instead of bash. A path outside the memory directory fails with ``` `path` must be a file in the memory directory. ```, and one through a symbolic link with ``` `path` must not go through a symbolic link: <path> ```. A `MEMORY.md` past either limit is not written: ``` MEMORY.md would be <lines>/100 lines, <size>/10KB. Keep it within the limit: move details to other files. ```
+
+Past 5 files for `list` or 15 lines for `read`, the result is collapsed until expanded.
 
 ## 5. Dream
 
