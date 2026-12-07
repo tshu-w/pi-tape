@@ -209,28 +209,38 @@ Past 5 files for `list` or 15 lines for `read`, the result is collapsed until ex
 
 ## 5. Dream
 
-Dream maintains memory in the background. An interactive session checks at startup and whenever it goes idle, at most once an hour. A run starts when both conditions hold: `minHours` have passed since the last run started, and the user has written `minMessages` messages since the last successful run (§6). User messages are entries with the `user` role; inputs from other Agents are custom messages and do not count. Dream runs one process at a time via `pi -p`, using `model` or Pi's default model. The prompt below is that process's `dream` section.
+Dream maintains memory in the background. An interactive session checks at startup and whenever it goes idle, at most once an hour. Runs start when both conditions hold: `minHours` have passed since the last runs started, and the user has written `minMessages` messages that no run reviewed (§6). User messages are entries with the `user` role; inputs from other Agents are custom messages and do not count. Dream runs one process at a time via `pi -p`, using `model` or Pi's default model. The prompt below is that process's `dream` section, and the run's request becomes its input.
 
-Dream reads entries recorded since the last successful run started, oldest first, tagging each item with its `entryId` and `sessionFile`. From each session in the window, Dream includes:
-- The latest summary in the window.
-- Every user message in full.
-- After that summary, assistant text up to 600 bytes and one line per tool call.
+### Dream input
 
-The items fill at most 200 KiB, the newest kept and sent oldest first; a single item past it is cut. When items are left out, the input header says:
+As pi-domo's memory plugin, a run reviews the entries of the sessions, each once, that no run reviewed yet: in each session, those after its cursor, the ID of the last entry a successful run took, or, before it has one, those after the time of Dream's first look, less `minHours`, by each entry's time, as an imported entry can be older than one after it. Entries a fork copied from its source session are the source's. Each session's stop before its first entry newer than the time the runs were due. An entry without a time goes with the one before it. The cursors and that time are kept in Dream's state file, written with the state that ends a run.
 
-```text
-Omitted: the <n> oldest items, past the input limit; find them with tape(action='search', scope='all', end='<time of the oldest item kept>').
-```
+Each entry is written as Pi's compaction writes a conversation (`serializeConversation`), under `### entryId=<ID> · <time>`, or `### entryId=<ID>` without a time, each session's entries under `## sessionFile=<path>`:
 
-Dream uses only `read`, `write`, `edit`, and `tape`, edits only the memory directory, and backs up each file before its first edit. Changes proposed for other files go into the report as suggestions. Dream's final answer is saved as the report. A run stops after 50 tool rounds and fails with `the run ended turn_limit`. A failed run's report starts with `Failed: <error>`, a line on what it changed, and `Memory before the run: <backup directory>` when it changed something, then its answer. The first interactive session that goes idle after the run shows the notice (§7). Only a run that settles with a normal stop and a nonempty report counts as successful; otherwise it fails with `the run ended without a complete report`, or `the run ended without an answer` when there is no reply.
+| Entry | Written as | Kept |
+| --- | --- | --- |
+| The user's message | `[User]: <text>` | 8,000 characters: the first and last 4,000 |
+| An answer without tool calls | `[Assistant]: <text>` | 8,000 characters: the first and last 4,000 |
+| An answer with tool calls | `[Assistant]: <text>`, then `[Assistant tool calls]: <name>(<key>=<JSON>, …); …` | its text 1,000 characters: the first and last 500; each call 300: the first 300 |
+| A failed tool result | `[Tool result]: <text>` | its first line, up to 300 characters |
+| A custom message with `display: true`, such as another Agent's | `[<customType>]: <text>` | 1,000 characters: the first and last 500 |
+| The latest compaction of a session's entries in the runs | `[Summary]: <summary>` | 8,000 characters: the first and last 4,000 |
+
+Thinking, the other tool results, earlier compactions, `!` commands, branch summaries, and other entries are left out. A message's text blocks are joined as Pi joins them: an answer's a line apart, the others' with nothing between. Characters are UTF-16 code units, as Pi counts them. Text past its limit keeps its first part, and its last where the table names one, with Pi's mark of a cut, `[... <n> more characters truncated]`, `<n>` the characters left out, a blank line on each side.
+
+A run takes the oldest of these entries, each session's in the order written, until they fill 200 KiB as UTF-8, a blank line apart; one alone past that is cut there, marked the same way. Its input starts `# Dream input`, then `Range: <time of the first> → <time of the last>`. After a run that succeeds, each session's cursor moves to the last entry the run took, or to its last entry in the runs when the run took all of them or there were none to review; a run that fails moves none. While entries remain, the next run starts at once, as another process, with its own 50 tool rounds and its own report; a run that fails ends them.
+
+### Running
+
+Dream uses only `read`, `write`, `edit`, and `tape`, edits only the memory directory, and backs up each file before its first edit. Changes proposed for other files go into the report as suggestions. Dream's final answer is saved as the report. A run stops after 50 tool rounds and fails with `the run ended turn_limit`. A failed run's report starts with `Dream failed: <error>`, a line on what it changed, and `Memory before the run: <backup directory>` when it changed something, then its answer. The first interactive session that goes idle after the run shows the notice (§7). Only a run that settles with a normal stop and a nonempty report counts as successful; otherwise it fails with `the run ended without a complete report`, or `the run ended without an answer` when there is no reply.
 
 Dream stores reports and backups for the last 30 runs in `<agent-dir>/tape/dream/`. A lock prevents a second run from starting; Dream ignores locks older than two hours.
 
 ```text
 Memory maintenance, run unattended: no one will answer questions, and your final answer is saved as the report.
-Memory is what past sessions learned and future ones should know without searching for it. It lives in <memory> (<files>); `MEMORY.md` is its index, loaded into every session up to 100 lines and 10KB.
+Memory lives in the memory directory, <memory> (<files>); `MEMORY.md` is its index, loaded into every session up to 100 lines and 10KB.
 Edit only the memory directory. Keep memory true, current, and small. Use absolute dates. Link every file from `MEMORY.md`, and drop lines that point to missing files.
-<input> lists, from <since> to <until>, each session's latest summary, the user's messages, and the entries after that summary, each with its entryId and sessionFile. The user's messages are the ground truth to check memory against.
+The user's message lists the conversations' entries no earlier run reviewed, oldest first, each session's under `## sessionFile=…` and each entry under `### entryId=…`, as a compaction writes them: `[User]`, `[Assistant]`, `[Assistant tool calls]`, failed `[Tool result]`s, a session's latest `[Summary]`, and other agents' messages under their kind. Long text is cut, marked `[... N more characters truncated]`; read the rest with `tape` when it matters. The user's messages are the ground truth to check memory against.
 
 Write the report in the user's language, with these sections:
 - `## Changes`: one line per changed file, `- <file>: <reason>`, with <file> relative to the memory directory; then each change with before → after and the evidence entryIds. Write `No changes` if there are none.
@@ -265,10 +275,12 @@ Invalid settings produce a startup warning. An invalid `compactAt` disables the 
 
 A compaction shows as Pi's compaction message; expanded, it shows the summary. Pi shows its compaction indicator for its own triggers and `/compact`. For a compaction at the end of a turn, the working indicator reads `Compacting context... (<interrupt key> to cancel)`, as Pi's does. Pressing the configured interrupt key cancels the compaction. A failed compaction shows its error.
 
-The Dream notice is a one-line entry outside the model's context:
+The Dream notice is a one-line entry outside the model's context, as pi-domo's, after the runs of a trigger end:
 
 ```text
-Dream: <summary> · report: <path>
+Dream: <changes> · report: <path>
+Dream: <n> runs · <changes> · reports: <first path> to <last file name>
+Dream failed: <error> · <changes> · report: <path>
 ```
 
-`Dream` is bold. `<summary>` is `<n> files changed`, or `No changes`, then ` · <n> suggestions` when the report suggests changes to other files; a count of one is singular, as in `1 file changed · 1 suggestion`. A failed run shows `Failed: <error>` before the summary of what it changed, without suggestions.
+`<changes>` is `<n> files changed` across the runs, or `No changes`, then ` · <n> suggestions` when the reports suggest changes to other files, not after a failure; a count of one is singular, as in `1 file changed · 1 suggestion`. A failed notice shows in the error color.

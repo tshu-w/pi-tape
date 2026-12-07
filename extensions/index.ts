@@ -14,7 +14,7 @@ import { createMemory } from "./memory.js";
 import { registerMemoryTool } from "./memory-tool.js";
 import {
 	DREAM_ENV, dreamAgentEnd, dreamAgentSettled, dreamPromptSection, dreamSessionShutdown,
-	dreamSessionStart, dreamToolCall, dreamTurnEnd, getDreamSettingsWarnings, maybeStartDream, registerDreamRenderer, showDreamNotice,
+	dreamInputMessage, dreamSessionStart, dreamToolCall, dreamTurnEnd, getDreamSettingsWarnings, maybeStartDream, registerDreamRenderer, showDreamNotice,
 } from "./dream.js";
 
 export { prepareProjectedAnchorCompaction } from "./legacy.js";
@@ -287,5 +287,9 @@ export default function (pi: ExtensionAPI) {
 		dreamAgentSettled(event); showNotice(); startDream();
 	});
 	pi.on("agent_end", dreamAgentEnd);
+	pi.on("input", (event) => {
+		const text = dreamInputMessage(event.text);
+		return text === undefined ? undefined : { action: "transform" as const, text };
+	});
 	pi.on("session_shutdown", () => { clearFallback(); noticeCtx = undefined; dreamSessionShutdown(); });
 }

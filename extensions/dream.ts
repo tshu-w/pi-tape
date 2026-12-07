@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-	getAgentDir,
+	getAgentDir, serializeConversation,
 	type AgentEndEvent, type AgentSettledEvent, type ExtensionAPI, type ExtensionContext, type ToolCallEvent, type ToolCallEventResult, type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -31,10 +31,21 @@ interface DreamSettings {
 	model?: string;
 }
 
+/** What a trigger's runs before this one did. */
+interface Done {
+	reports: string[];
+	changed: string[];
+	suggestions: number;
+}
+
 interface DreamRunBase {
 	id: string;
+	/** Where review starts for a session without a cursor. */
 	since: string;
 	startedAt: string;
+	/** The time the trigger's runs were due: entries after it wait for the next trigger. */
+	until?: string;
+	done?: Done;
 	pid?: number;
 }
 
@@ -47,8 +58,8 @@ interface FinishedDreamRun extends DreamRunBase {
 	finishedAt: string;
 	noticed?: false;
 	error?: string;
-	files?: DreamFileChange[];
-	suggestions?: string[];
+	/** The trigger's one-line outcome. */
+	text?: string;
 }
 
 interface NoticedDreamRun extends DreamRunBase {
@@ -65,6 +76,7 @@ interface DreamState {
 	/** Where counting starts before the first successful run, so messages accumulate across days. */
 	firstSince?: string;
 	lastRun?: DreamRun;
+	cursors?: Cursors;
 }
 
 interface DreamFileChange {
@@ -72,7 +84,10 @@ interface DreamFileChange {
 }
 
 interface DreamNotice {
-	summary: string;
+	text?: string;
+	failed?: boolean;
+	/** Before pi-domo's outcome line. */
+	summary?: string;
 	error?: string;
 	report?: string;
 }
@@ -133,12 +148,6 @@ export function readDreamSettings(): DreamSettings {
 	};
 }
 
-function isDreamFileChange(value: unknown): value is DreamFileChange {
-	if (!value || typeof value !== "object") return false;
-	const file = value as Record<string, unknown>;
-	return typeof file.label === "string";
-}
-
 function parseDreamRun(value: unknown): DreamRun | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const raw = value as Record<string, unknown>;
@@ -148,6 +157,8 @@ function parseDreamRun(value: unknown): DreamRun | undefined {
 		since: raw.since,
 		startedAt: raw.startedAt,
 		...(typeof raw.pid === "number" ? { pid: raw.pid } : {}),
+		...(typeof raw.until === "string" ? { until: raw.until } : {}),
+		...(isDone(raw.done) ? { done: raw.done } : {}),
 	};
 	if (typeof raw.finishedAt !== "string") return base;
 	const common = {
@@ -159,9 +170,13 @@ function parseDreamRun(value: unknown): DreamRun | undefined {
 	return {
 		...common,
 		...(raw.noticed === false ? { noticed: false } : {}),
-		...(Array.isArray(raw.files) && raw.files.every(isDreamFileChange) ? { files: raw.files } : {}),
-		...(Array.isArray(raw.suggestions) && raw.suggestions.every((line): line is string => typeof line === "string") ? { suggestions: raw.suggestions } : {}),
+		...(typeof raw.text === "string" ? { text: raw.text } : {}),
 	};
+}
+
+function isDone(value: unknown): value is Done {
+	const done = value as Done | undefined;
+	return !!done && Array.isArray(done.reports) && Array.isArray(done.changed) && typeof done.suggestions === "number";
 }
 
 function readState(): DreamState {
@@ -175,6 +190,7 @@ function readState(): DreamState {
 			...(typeof data.lastSuccess === "string" ? { lastSuccess: data.lastSuccess } : {}),
 			...(typeof data.firstSince === "string" ? { firstSince: data.firstSince } : {}),
 			...(lastRun ? { lastRun } : {}),
+			...(data.cursors && typeof data.cursors === "object" && !Array.isArray(data.cursors) ? { cursors: data.cursors as Cursors } : {}),
 		};
 	} catch {
 		return {};
@@ -292,14 +308,34 @@ function releaseLock(id: string): void {
 	}, 3);
 }
 
+/** Hands the lock from run `from` to run `to`, as a trigger's runs go on, with no moment it is free. */
+function handOverLock(now: number, from: string, to: string): boolean {
+	return withLockMutex((held) => {
+		const lock = lockPath();
+		if (lockOwner(lock) !== from) return false;
+		const tmp = `${lock}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, `${process.pid} ${new Date(now).toISOString()} ${to}\n`);
+		if (!held()) {
+			fs.rmSync(tmp);
+			return false;
+		}
+		fs.renameSync(tmp, lock);
+		return true;
+	}, 20) ?? false;
+}
+
 function newRunId(now: number): string {
 	const date = new Date(now);
 	const pad = (n: number) => String(n).padStart(2, "0");
 	const minute = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}`;
 	const second = `${minute}${pad(date.getSeconds())}`;
+	// After every report kept of the same minute, so that pruning, which keeps the last of them, never frees a name to reuse.
+	let names: string[] = [];
+	try { names = fs.readdirSync(dreamDir()); } catch {}
+	const last = names.filter((name) => name.startsWith(minute) && name.endsWith(".md")).map((name) => name.slice(0, -3)).sort().at(-1);
 	for (let n = 0; ; n++) {
-		const id = n === 0 ? minute : n === 1 ? second : `${second}-${n}`;
-		if (!fs.existsSync(reportPath(id))) return id;
+		const id = n === 0 ? minute : n === 1 ? second : `${second}-${String(n).padStart(4, "0")}`;
+		if (last === undefined || id > last) return id;
 	}
 }
 
@@ -336,116 +372,179 @@ function sessionFilesModifiedAfter(sinceMs: number): string[] {
 			} catch {}
 		}
 	}
-	return files;
+	return files.sort();
 }
 
-function entryTime(entry: any): number {
+/** An entry's time in milliseconds; none when missing or invalid. */
+function entryTime(entry: any): number | undefined {
 	const raw = entry?.timestamp ?? entry?.message?.timestamp;
-	return typeof raw === "number" ? raw : Date.parse(raw);
+	const at = typeof raw === "number" ? raw : Date.parse(raw);
+	return Number.isNaN(at) ? undefined : at;
 }
 
-const userMessageTimes = new Map<string, { offset: number; times: number[] }>();
+/** A session file's header and entries, in the order they were written; none when it cannot be read. */
+function sessionEntries(file: string): { header: any; entries: any[] } | undefined {
+	let raw: string;
+	try { raw = fs.readFileSync(file, "utf-8"); } catch { return undefined; }
+	let header: any;
+	const entries: any[] = [];
+	for (const line of raw.split("\n")) {
+		let entry: any;
+		try { entry = JSON.parse(line); } catch { continue; }
+		if (entry?.type === "session") header ??= entry;
+		else if (entry && typeof entry.id === "string") entries.push(entry);
+	}
+	return { header, entries };
+}
 
-async function countUserMessagesSince(sinceMs: number, enough: number): Promise<number> {
-	let count = 0;
-	for (const file of sessionFilesModifiedAfter(sinceMs)) {
-		let scanned = userMessageTimes.get(file);
-		try {
-			const size = (await fs.promises.stat(file)).size;
-			if (!scanned || size < scanned.offset) scanned = { offset: 0, times: [] };
-			if (size > scanned.offset) {
-				const handle = await fs.promises.open(file, "r");
-				const buffer = Buffer.alloc(size - scanned.offset);
-				try {
-					await handle.read(buffer, 0, buffer.length, scanned.offset);
-				} finally {
-					await handle.close();
-				}
-				const complete = buffer.lastIndexOf(0x0a) + 1;
-				for (const line of buffer.subarray(0, complete).toString("utf-8").split("\n")) {
-					if (!line.includes('"user"')) continue;
-					let entry: any;
-					try { entry = JSON.parse(line); } catch { continue; }
-					if (entry?.type === "message" && entry.message?.role === "user") scanned.times.push(entryTime(entry));
-				}
-				scanned.offset += complete;
-			}
-		} catch {
-			continue;
+/** Each session's cursor: the ID of the last entry a successful run took. */
+export type Cursors = Record<string, string>;
+
+/**
+ * Each session, once, with its entries no run reviewed, as pi-domo's: those after its cursor, or, without one, those after
+ * `since`, read entry by entry, as an imported entry can be older than one after it; in the order they were written, up
+ * to the first newer than `until`, an entry without a time going with the one before it. Entries a fork copied are its
+ * source's. `last`: the last entry up to there, where a success that took them all moves the cursor.
+ */
+function* unread(cursors: Cursors, since: number, until: number) {
+	const seen = new Set<string>();
+	for (const file of sessionFilesModifiedAfter(since)) {
+		const session = sessionEntries(file);
+		if (!session) continue;
+		// A session file without an ID, as an old one, by its path.
+		const id = typeof session.header?.id === "string" ? session.header.id : file;
+		if (seen.has(id)) continue;
+		seen.add(id);
+		const parent = typeof session.header?.parentSession === "string" ? sessionEntries(session.header.parentSession) : undefined;
+		const copied = new Set(parent?.entries.map((entry) => entry.id));
+		const own = session.entries.filter((entry) => !copied.has(entry.id));
+		const at = cursors[id] === undefined ? -1 : own.findIndex((entry) => entry.id === cursors[id]);
+		const cursor = at >= 0;
+		const after = own.slice(at + 1);
+		const unreviewed: any[] = [];
+		let [time, end] = [-Infinity, 0];
+		for (const entry of after) {
+			time = entryTime(entry) ?? time;
+			if (time > until) break;
+			end++;
+			if (cursor || time > since) unreviewed.push(entry);
 		}
-		userMessageTimes.set(file, scanned);
-		count += scanned.times.filter((time) => time > sinceMs).length;
-		if (count >= enough) return count;
+		yield { sessionId: id, file, entries: unreviewed, last: after[end - 1]?.id as string | undefined };
+	}
+}
+
+async function countUserMessagesSince(cursors: Cursors, since: number, until: number, enough: number): Promise<number> {
+	let count = 0;
+	for (const { entries } of unread(cursors, since, until)) {
+		count += entries.filter((entry) => entry.type === "message" && entry.message?.role === "user").length;
+		if (count >= enough) break;
 	}
 	return count;
 }
 
-function messageText(message: any): string {
-	return typeof message?.content === "string" ? message.content
-		: Array.isArray(message?.content) ? message.content.filter((part: any) => part?.type === "text").map((part: any) => part.text).join("\n")
-		: "";
+/** A message's text blocks, as Pi's `contentText` joins them: an answer's a line apart, the others' with nothing between. */
+const messageText = (content: unknown, separator = "\n"): string =>
+	typeof content === "string" ? content : Array.isArray(content) ? content.filter((part: any) => part?.type === "text").map((part: any) => part.text).join(separator) : "";
+
+/** Each entry's limits, in UTF-16 code units as Pi counts them, as pi-domo's. */
+const WHOLE = 8000;
+const STEP = 1000;
+const CALL = 300;
+
+/** At most `max` units of `text`, without splitting a surrogate pair, from its start, or from its end. */
+const head = (text: string, max: number) => text.slice(0, /[\uD800-\uDBFF]/.test(text[max - 1] ?? "") ? max - 1 : max);
+const tail = (text: string, max: number) => (max <= 0 ? "" : text.slice(/[\uDC00-\uDFFF]/.test(text[text.length - max] ?? "") ? text.length - max + 1 : text.length - max));
+
+/**
+ * `text` within `max` units: its first part, and its last half when `ends`, with Pi's mark of what was left out between
+ * (core/compaction/utils.ts `truncateForSummary`, MIT, © Mario Zechner).
+ */
+function cut(text: string, max: number, ends = false) {
+	if (text.length <= max) return text;
+	const [start, end] = [head(text, ends ? max / 2 : max), ends ? tail(text, max / 2) : ""];
+	const mark = `[... ${text.length - start.length - end.length} more characters truncated]`;
+	return end ? `${start}\n\n${mark}\n\n${end}` : `${start}\n\n${mark}`;
 }
 
-/** Latest summaries, full user messages, and later assistant entries in (since, until]. */
-export function buildDreamInput(sinceMs: number, untilMs: number): { text: string; summaries: number; messages: number; entries: number } {
-	const items: Array<{ time: number; block: string; kind: "summary" | "user" | "assistant" }> = [];
-	for (const file of sessionFilesModifiedAfter(sinceMs)) {
-		let raw: string;
-		try { raw = fs.readFileSync(file, "utf-8"); } catch { continue; }
-		const window: any[] = [];
-		for (const line of raw.split("\n")) {
-			let entry: any;
-			try { entry = JSON.parse(line); } catch { continue; }
-			const time = entryTime(entry);
-			if (time > sinceMs && time <= untilMs) window.push(entry);
-		}
-		const latest = window.findLastIndex((entry) => entry.type === "compaction");
-		for (let index = 0; index < window.length; index++) {
-			const entry = window[index];
-			const message = entry.type === "message" ? entry.message : undefined;
-			let kind: "summary" | "user" | "assistant";
-			let text: string;
-			if (index === latest) {
-				kind = "summary";
-				text = entry.summary;
-			} else if (message?.role === "user") {
-				kind = "user";
-				text = messageText(message);
-			} else if (index > latest && message?.role === "assistant") {
-				kind = "assistant";
-				const fullText = messageText(message);
-				let excerpt = "";
-				for (const char of fullText) {
-					if (Buffer.byteLength(excerpt + char, "utf-8") > 600) break;
-					excerpt += char;
-				}
-				const calls = (Array.isArray(message.content) ? message.content : []).filter((part: any) => part?.type === "toolCall")
-					.map((part: any) => `tool_call ${part.name} ${JSON.stringify(part.arguments)}`);
-				text = [excerpt, ...calls].filter(Boolean).join("\n");
-				if (!text) continue;
-			} else continue;
-			const time = entryTime(entry);
-			const head = `## ${new Date(time).toISOString()} ${kind} · entryId=${entry.id} · sessionFile=${file}`;
-			items.push({ time, kind, block: `${head}\n${text}\n` });
-		}
+/** Pi's lines for these messages (`serializeConversation`). */
+const serialized = (...messages: object[]) => serializeConversation(messages as never);
+
+/** A tool call as Pi writes it, within its limit. */
+const callText = (call: object) => cut(serialized({ role: "assistant", content: [call] }).replace(/^\[Assistant tool calls\]: /, ""), CALL);
+
+/** An entry as a run's input has it, as pi-domo's, if it has it; `summary` is the ID of the compaction it keeps. */
+function written(entry: any, summary: string | undefined): string | undefined {
+	if (entry.type === "compaction") return entry.id === summary ? `[Summary]: ${cut(String(entry.summary ?? ""), WHOLE, true)}` : undefined;
+	// Another Agent's message, or another extension's, as Pi shows a custom message with `display: true`.
+	if (entry.type === "custom_message") {
+		const shown = entry.display === true ? messageText(entry.content, "") : "";
+		return shown ? `[${entry.customType}]: ${cut(shown, STEP, true)}` : undefined;
 	}
-	// As pi-domo's: the newest items, as many as the input limit holds, oldest first; one alone past it is cut.
-	items.sort((a, b) => b.time - a.time);
-	let [kept, bytes] = [0, 0];
-	while (kept < items.length && (bytes += Buffer.byteLength(items[kept].block) + 2) <= INPUT_BYTES) kept++;
-	if (!kept && items.length) (items[0].block = `${Buffer.from(items[0].block).subarray(0, INPUT_BYTES).toString("utf8")}\n[cut at the input limit]\n`), (kept = 1);
-	const omitted = items.length - kept;
-	items.splice(kept);
-	items.reverse();
-	const summaries = items.filter((item) => item.kind === "summary").length;
-	const messages = items.filter((item) => item.kind === "user").length;
-	const entries = items.length - summaries - messages;
-	const header = ["# Dream input",
-		`Range: ${new Date(sinceMs).toISOString()} → ${new Date(untilMs).toISOString()}`,
-		`Items: ${summaries} summaries, ${messages} user messages, ${entries} entries`,
-		...(omitted ? [`Omitted: the ${omitted} oldest items, past the input limit; find them with tape(action='search', scope='all', end='${new Date(items[0].time).toISOString()}').`] : []),
-	].join("\n");
-	return { text: [header, ...items.map((item) => item.block)].join("\n\n"), summaries, messages, entries };
+	const message = entry.type === "message" ? entry.message : undefined;
+	if (message?.role === "user") return serialized({ role: "user", content: cut(messageText(message.content, ""), WHOLE, true) }) || undefined;
+	if (message?.role === "assistant") {
+		const calls = (Array.isArray(message.content) ? message.content : []).filter((part: any) => part?.type === "toolCall");
+		const text = cut(messageText(message.content), calls.length ? STEP : WHOLE, true);
+		const parts = [text && serialized({ role: "assistant", content: [{ type: "text", text }] }), calls.length && `[Assistant tool calls]: ${calls.map(callText).join("; ")}`];
+		return parts.filter(Boolean).join("\n\n") || undefined;
+	}
+	if (message?.role === "toolResult") {
+		if (!message.isError) return undefined;
+		const text = messageText(message.content, "");
+		const line = head(text.split("\n")[0]!, CALL);
+		return serialized({ role: "toolResult", content: [{ type: "text", text: line.length < text.length ? `${line}\n\n[... ${text.length - line.length} more characters truncated]` : line }] }) || undefined;
+	}
+	return undefined;
+}
+
+/**
+ * A run's input, as pi-domo's: the oldest entries no run reviewed, as many as 200 KiB holds; with the cursors a success
+ * moves to, and whether entries remain for another run.
+ */
+export function dreamInput(cursors: Cursors, since: number, until: number) {
+	type Item = { id: string; at: number | undefined; order: number; seq: number; block: string };
+	const sessions: { sessionId: string; file: string; last: string | undefined; items: Item[]; taken: number }[] = [];
+	let seq = 0;
+	for (const { sessionId, file, entries, last } of unread(cursors, since, until)) {
+		const summary = entries.findLast((entry) => entry.type === "compaction")?.id;
+		// An entry without a time goes with the one before it.
+		let order = since;
+		const items: Item[] = [];
+		for (const entry of entries) {
+			const at = entryTime(entry);
+			order = at ?? order;
+			const text = written(entry, summary);
+			if (text) items.push({ id: entry.id, at, order, seq: seq++, block: `${at === undefined ? `### entryId=${entry.id}` : `### entryId=${entry.id} · ${new Date(at).toISOString()}`}\n${text}` });
+		}
+		sessions.push({ sessionId, file, last, items, taken: 0 });
+	}
+	// The oldest first, each session's in the order written; one alone past the budget is cut there.
+	let bytes = 0;
+	for (;;) {
+		const next = sessions.filter((session) => session.taken < session.items.length).sort((a, b) => a.items[a.taken]!.order - b.items[b.taken]!.order || a.items[a.taken]!.seq - b.items[b.taken]!.seq)[0];
+		if (!next) break;
+		const item = next.items[next.taken]!;
+		const size = Buffer.byteLength(item.block) + 2;
+		if (bytes + size > INPUT_BYTES) {
+			if (bytes) break;
+			let kept = item.block;
+			while (Buffer.byteLength(kept) + 64 > INPUT_BYTES) kept = head(kept, Math.floor((kept.length * (INPUT_BYTES - 64)) / Buffer.byteLength(kept)));
+			item.block = `${kept}\n\n[... ${item.block.length - kept.length} more characters truncated]`;
+		}
+		bytes += size;
+		next.taken++;
+		if (bytes >= INPUT_BYTES) break;
+	}
+	const advance: Cursors = {};
+	for (const session of sessions) {
+		if (session.taken === session.items.length) session.last !== undefined && (advance[session.sessionId] = session.last);
+		else if (session.taken) advance[session.sessionId] = session.items[session.taken - 1]!.id;
+	}
+	const taken = sessions.filter((session) => session.taken).sort((a, b) => a.items[0]!.order - b.items[0]!.order || a.items[0]!.seq - b.items[0]!.seq);
+	const times = taken.flatMap((session) => session.items.slice(0, session.taken).flatMap((item) => (item.at === undefined ? [] : [item.at])));
+	const header = ["# Dream input", ...(times.length ? [`Range: ${new Date(Math.min(...times)).toISOString()} → ${new Date(Math.max(...times)).toISOString()}`] : [])].join("\n");
+	const content = [header, ...taken.map((session) => [`## sessionFile=${session.file}`, ...session.items.slice(0, session.taken).map((item) => item.block)].join("\n\n"))].join("\n\n");
+	return { content, advance, more: sessions.some((session) => session.taken < session.items.length) };
 }
 
 let lastCheck = Number.NEGATIVE_INFINITY;
@@ -462,18 +561,26 @@ export async function maybeStartDream(mode: string, now = Date.now(), onExit?: (
 	if (state.lastAttempt && now - Date.parse(state.lastAttempt) < settings.minHours * HOUR_MS) return "not-due";
 	if (now - lastCheck < CHECK_INTERVAL_MS) return "checked-recently";
 	lastCheck = now;
-	const since = state.lastSuccess ?? state.firstSince ?? new Date(now - settings.minHours * HOUR_MS).toISOString();
-	if (!state.lastSuccess && !state.firstSince) writeState({ ...state, firstSince: since });
-	if (await countUserMessagesSince(Date.parse(since), settings.minMessages) < settings.minMessages) return "too-few-messages";
+	// Where review starts: Dream's first look, less `minHours`, kept from that look on with the cursors.
+	// From an older pi-tape without cursors, where its last success left review.
+	const since = (!state.cursors && state.lastSuccess) || state.firstSince || new Date(now - settings.minHours * HOUR_MS).toISOString();
+	if (state.firstSince !== since) writeState({ ...readState(), firstSince: since });
+	if (await countUserMessagesSince(state.cursors ?? {}, Date.parse(since), now, settings.minMessages) < settings.minMessages) return "too-few-messages";
 	const id = newRunId(now);
 	if (!acquireLock(now, id)) return "locked";
-
 	const startedAt = new Date(now).toISOString();
-	pruneRuns(RUNS_KEPT - 1);
-	writeState({ ...readState(), lastAttempt: startedAt, lastRun: { id, since, startedAt } });
+	writeState({ ...readState(), lastAttempt: startedAt, lastRun: { id, since, startedAt, until: startedAt, done: { reports: [], changed: [], suggestions: 0 } } });
+	startRun(id, settings, onExit);
+	return "started";
+}
 
+/** Starts the detached process of the run `id`, which state has as its last run and the lock names. */
+function startRun(id: string, settings: DreamSettings, onExit?: () => void): void {
+	pruneRuns(RUNS_KEPT - 1);
 	const fail = (error: unknown) => {
-		updateRun(id, (run) => ({ id: run.id, since: run.since, startedAt: run.startedAt, pid: run.pid, finishedAt: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) }));
+		const message = (error instanceof Error ? error.message : String(error)) || "Unknown error";
+		try { fs.writeFileSync(reportPath(id), `Dream failed: ${message}\nNo changes\n`); } catch {}
+		updateRun(id, (run) => ({ id: run.id, since: run.since, startedAt: run.startedAt, pid: run.pid, finishedAt: new Date().toISOString(), error: message, text: outcome(add(run.done, { reports: [reportPath(run.id)], changed: [], suggestions: 0 }), message) }));
 		releaseLock(id);
 		onExit?.();
 	};
@@ -491,17 +598,30 @@ export async function maybeStartDream(mode: string, now = Date.now(), onExit?: (
 		fs.closeSync(out);
 		if (child.pid) updateRun(id, (run) => ({ ...run, pid: child.pid }));
 		child.on("error", fail);
-		child.on("exit", () => onExit?.());
+		child.on("exit", () => onExit && follow(id, onExit));
 		child.unref();
 	} catch (error) {
 		fail(error);
 	}
-	return "started";
 }
 
-function summarize(files: number, suggestions: number): string {
-	const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
-	return [files ? `${count(files, "file")} changed` : "No changes", ...(suggestions ? [count(suggestions, "suggestion")] : [])].join(" · ");
+/** `onExit` once the runs after `id`, which each run starts from the one before, end too. */
+function follow(id: string, onExit: () => void): void {
+	const run = readState().lastRun;
+	if (run && run.id !== id && !run.finishedAt && run.pid && processAlive(run.pid)) return void setTimeout(() => follow(id, onExit), 5000).unref();
+	onExit();
+}
+
+const counted = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+const changedText = (files: number) => (files ? `${counted(files, "file")} changed` : "No changes");
+/** What a trigger's runs did, with the last. */
+const add = (done: Done | undefined, last: Done): Done => ({ reports: [...(done?.reports ?? []), ...last.reports], changed: [...new Set([...(done?.changed ?? []), ...last.changed])], suggestions: (done?.suggestions ?? 0) + last.suggestions });
+
+/** The one line of a trigger's runs, the last of which failed with `error`, as pi-domo's; a run alone's names its report. */
+function outcome(done: Done, error: string | undefined): string {
+	const changed = `${changedText(done.changed.length)}${error === undefined && done.suggestions ? ` · ${counted(done.suggestions, "suggestion")}` : ""}`;
+	const what = done.reports.length === 1 ? `${changed} · report: ${done.reports[0]}` : `${counted(done.reports.length, "run")} · ${changed} · reports: ${done.reports[0]} to ${path.basename(done.reports.at(-1)!)}`;
+	return error === undefined ? `Dream: ${what}` : `Dream failed: ${error} · ${what}`;
 }
 
 function suggestionsFor(report: string): string[] {
@@ -532,16 +652,17 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 	if (!run || run.noticed) return;
 	if (!run.finishedAt && (run.pid ? processAlive(run.pid) : lockIsFresh(now))) return;
 
-	const notice: DreamNotice = {
-		summary: run.finishedAt ? summarize(run.files?.length ?? 0, run.error ? 0 : run.suggestions?.length ?? 0) : "",
-		report: reportPath(run.id),
-	};
+	let error = run.finishedAt ? run.error : undefined;
 	if (!run.finishedAt) {
-		notice.error = reportTail(run.id) ?? "the dream process exited without a result";
+		error = reportTail(run.id) ?? "the dream process exited without a result";
+		const answer = readOptional(reportPath(run.id)) ?? "";
+		try { fs.writeFileSync(reportPath(run.id), `Dream failed: ${error}\nNo changes\n${answer && `\n${answer}`}`); } catch {}
 		releaseLock(run.id);
-	} else if (run.error) {
-		notice.error = run.error;
 	}
+	const notice: DreamNotice = {
+		text: run.finishedAt && run.text ? run.text : outcome(add(run.done, { reports: [reportPath(run.id)], changed: [], suggestions: 0 }), error),
+		failed: error !== undefined,
+	};
 	pi.appendEntry(ENTRY_TYPE, notice);
 	updateRun(run.id, (current) => ({
 		id: current.id,
@@ -550,23 +671,23 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 		pid: current.pid,
 		noticed: true,
 		finishedAt: current.finishedAt ?? new Date(now).toISOString(),
-		error: notice.error,
+		error,
 	}));
 }
 
 export function registerDreamRenderer(pi: ExtensionAPI): void {
 	pi.registerEntryRenderer?.(ENTRY_TYPE, (entry, _options, theme) => {
 		const data = entry.data as DreamNotice;
-		const parts = [data.error ? theme.fg("error", `Failed: ${data.error.replace(/\s*\n\s*/g, " ")}`) : data.summary, ...(data.error && data.summary ? [data.summary] : []), ...(data.report ? [`report: ${data.report}`] : [])];
+		if (data.text) return new Text(data.failed ? theme.fg("error", data.text) : data.text, 1, 0);
+		const parts = [data.error ? theme.fg("error", `Failed: ${data.error.replace(/\s*\n\s*/g, " ")}`) : data.summary ?? "", ...(data.error && data.summary ? [data.summary] : []), ...(data.report ? [`report: ${data.report}`] : [])];
 		return new Text(`${theme.bold("Dream")}: ${parts.join(" · ")}`, 1, 0);
 	});
 }
 
 let activeRun: {
-	id: string;
-	since: string;
-	startedAt: string;
-	inputDir: string;
+	run: DreamRunBase;
+	/** The run's input, with the cursors a success moves to, and whether entries remain for another run. */
+	input: ReturnType<typeof dreamInput>;
 	report?: string;
 	error?: string;
 	/** Set once the agent run has settled, after any automatic retries. */
@@ -626,18 +747,19 @@ export function dreamSessionStart(): void {
 	if (!process.env[DREAM_ENV]) return;
 	const run = readState().lastRun;
 	if (!run || run.finishedAt) return;
-	const inputDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tape-dream-"));
-	activeRun = { id: run.id, since: run.since, startedAt: run.startedAt, inputDir, turns: 0, originals: new Map() };
-	fs.writeFileSync(path.join(inputDir, "input.md"), buildDreamInput(Date.parse(run.since), Date.parse(run.startedAt)).text);
+	const input = dreamInput(readState().cursors ?? {}, Date.parse(run.since), Date.parse(run.until ?? run.startedAt));
+	activeRun = { run, input, turns: 0, originals: new Map() };
+}
+
+/** The run's request, which becomes its input: the data, as the instructions are in the system prompt. */
+export function dreamInputMessage(text: string): string | undefined {
+	return activeRun && text === DREAM_REQUEST ? activeRun.input.content : undefined;
 }
 
 export function dreamPromptSection(): string | undefined {
 	if (!activeRun) return undefined;
 	const files = memoryFiles();
 	const values: Record<string, string> = {
-		input: path.join(activeRun.inputDir, "input.md"),
-		since: activeRun.since,
-		until: activeRun.startedAt,
 		memory: memoryDir(),
 		files: files.length ? files.join(", ") : "none yet",
 	};
@@ -664,7 +786,7 @@ export function dreamToolCall(event: ToolCallEvent, ctx: ExtensionContext): Tool
 	if (activeRun && !activeRun.originals.has(target)) {
 		const content = readOptional(target);
 		if (content !== null) {
-			const backup = path.join(backupDir(activeRun.id), label);
+			const backup = path.join(backupDir(activeRun.run.id), label);
 			fs.mkdirSync(path.dirname(backup), { recursive: true });
 			fs.writeFileSync(backup, content);
 		}
@@ -701,38 +823,49 @@ export function dreamSessionShutdown(): void {
 	const run = activeRun;
 	activeRun = null;
 	if (!run.settled && !run.turnLimit) run.error = "the dream run was interrupted";
-	const files: DreamFileChange[] = [];
+	const { id } = run.run;
+	const changed: string[] = [];
 	for (const [target, original] of run.originals) {
 		const current = readOptional(target);
 		if (current === original.content) {
-			fs.rmSync(path.join(backupDir(run.id), original.label), { force: true });
+			fs.rmSync(path.join(backupDir(id), original.label), { force: true });
 			continue;
 		}
-		files.push({ label: original.label });
+		changed.push(original.label);
 	}
-	if (![...run.originals.values()].some((original) => original.content !== null && files.some((file) => file.label === original.label))) {
-		fs.rmSync(backupDir(run.id), { recursive: true, force: true });
+	if (![...run.originals.values()].some((original) => original.content !== null && changed.includes(original.label))) {
+		fs.rmSync(backupDir(id), { recursive: true, force: true });
 	}
-	fs.rmSync(run.inputDir, { recursive: true, force: true });
+	const { error } = run;
 	// As pi-domo's: a failed run's report starts with its error and what it changed, and says where memory before it is.
-	if (run.error) {
-		const answer = readOptional(reportPath(run.id)) ?? "";
-		const before = fs.existsSync(backupDir(run.id)) ? `\nMemory before the run: ${backupDir(run.id)}` : "";
-		fs.writeFileSync(reportPath(run.id), `Failed: ${run.error}\n${summarize(files.length, 0)}${before}\n${answer && `\n${answer}`}`);
+	if (error !== undefined) {
+		const answer = readOptional(reportPath(id)) ?? "";
+		const before = fs.existsSync(backupDir(id)) ? `\nMemory before the run: ${backupDir(id)}` : "";
+		fs.writeFileSync(reportPath(id), `Dream failed: ${error}\n${changedText(changed.length)}${before}\n${answer && `\n${answer}`}`);
 	}
-	const finishedAt = new Date().toISOString();
-	updateRun(run.id, (current) => {
-		const common = {
-			id: current.id,
-			since: current.since,
-			startedAt: current.startedAt,
-			pid: current.pid,
-			finishedAt,
-			error: run.error,
-		};
-		return current.noticed
-			? { ...common, noticed: true }
-			: { ...common, files, suggestions: suggestionsFor(run.report ?? "") };
-	}, run.error ? {} : { lastSuccess: run.startedAt });
-	releaseLock(run.id);
+	const done = add(run.run.done, { reports: [reportPath(id)], changed, suggestions: error === undefined ? suggestionsFor(run.report ?? "").length : 0 });
+	const succeeded = error === undefined;
+	const now = new Date();
+	const state = readState();
+	if (state.lastRun?.id !== id) return releaseLock(id);
+	// A success moves the cursors to the last entries the run took, with the state that ends it; a failure moves none.
+	const cursors = succeeded ? { ...state.cursors, ...run.input.advance } : state.cursors;
+	// While entries remain, the next run starts at once, with its own 50 tool rounds and its own report; a failure ends them.
+	const next = succeeded && run.input.more ? newRunId(now.getTime()) : undefined;
+	const settings = readDreamSettings();
+	if (next !== undefined) {
+		writeState({ ...state, cursors, lastSuccess: run.run.startedAt, lastRun: { id: next, since: run.run.since, startedAt: now.toISOString(), until: run.run.until ?? run.run.startedAt, done } });
+		if (handOverLock(now.getTime(), id, next)) return startRun(next, settings);
+		releaseLock(id);
+		return updateRun(next, (current) => ({ ...current, finishedAt: now.toISOString(), text: outcome(done, undefined) }));
+	}
+	writeState({
+		...state,
+		cursors,
+		...(succeeded ? { lastSuccess: run.run.startedAt } : {}),
+		lastRun: state.lastRun.noticed
+			? { id, since: run.run.since, startedAt: run.run.startedAt, pid: state.lastRun.pid, finishedAt: now.toISOString(), noticed: true, ...(error !== undefined && { error }) }
+			: { id, since: run.run.since, startedAt: run.run.startedAt, pid: state.lastRun.pid, finishedAt: now.toISOString(), ...(error !== undefined && { error }), text: outcome(done, error) },
+	});
+	releaseLock(id);
 }

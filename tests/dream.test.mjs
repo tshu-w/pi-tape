@@ -114,12 +114,11 @@ test("a dream run edits only memory files and the next startup shows its diff on
 	handlers.session_start({ type: "session_start", reason: "startup" }, tui);
 	handlers.session_start({ type: "session_start", reason: "startup" }, tui);
 	assert.equal(appended.length, 1);
-	assert.equal(appended[0].data.summary, "2 files changed · 1 suggestion");
+	assert.equal(appended[0].data.text, `Dream: 2 files changed · 1 suggestion · report: ${path.join(dreamDir, `${lastRun.id}.md`)}`);
 	initTheme("dark", false);
 	const theme = { bold: (text) => text, fg: (_color, text) => text };
 	const rendered = entryRenderers["tape-dream"](appended[0], { expanded: false }, theme).render(200).map((line) => line.trimEnd()).filter(Boolean);
-	assert.deepEqual(rendered, [` Dream: 2 files changed · 1 suggestion · report: ${appended[0].data.report}`]);
-	assert.equal(readState().lastRun.files, undefined);
+	assert.deepEqual(rendered, [` ${appended[0].data.text}`]);
 });
 
 test("a dream run shut down before settling or after an aborted settle fails as interrupted", async () => {
@@ -169,33 +168,40 @@ test("a dream run that reaches 50 tool rounds stops and fails with the turn limi
 	const state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
 	assert.equal(state.lastSuccess, lastSuccess);
 	assert.equal(state.lastRun.error, "the run ended turn_limit");
-	assert.equal(fs.readFileSync(path.join(dreamDir, "limited.md"), "utf-8"), "Failed: the run ended turn_limit\nNo changes\n\npartial report\n");
+	assert.equal(fs.readFileSync(path.join(dreamDir, "limited.md"), "utf-8"), "Dream failed: the run ended turn_limit\nNo changes\n\npartial report\n");
 });
 
-test("dream input keeps latest summaries, all user messages, and later assistant entries", () => {
+test("dream input writes each entry as pi-domo's, as Pi's compaction writes a conversation", () => {
 	const since = Date.parse("2026-01-01T00:00:00Z");
 	const until = since + 1_000_000;
-	writeSession(agentDir, "--extract--", "range.jsonl", "/w", [
+	const file = writeSession(agentDir, "--extract--", "range.jsonl", "/w", [
 		entry("before", since - 1, textMessage("user", "too old")),
-		{ type: "custom_message", id: "forwarded", timestamp: iso(since + 1), content: "relay" },
+		{ type: "custom_message", id: "forwarded", customType: "pi-agents", display: true, timestamp: iso(since + 1), content: [{ type: "text", text: "relay " }, { type: "text", text: "from another agent" }] },
+		{ type: "custom_message", id: "hidden", customType: "state", display: false, timestamp: iso(since + 1), content: "hidden note" },
 		{ type: "compaction", id: "old-summary", timestamp: iso(since + 1), summary: "obsolete summary" },
-		entry("assistant", since + 2, textMessage("assistant", "reply")),
+		entry("assistant", since + 2, { role: "assistant", content: [{ type: "thinking", thinking: "private thought" }, { type: "text", text: "final answer" }] }),
 		{ type: "compaction", id: "summary", timestamp: iso(since + 3), summary: "latest summary" },
-		entry("later", since + 4, { role: "assistant", content: [{ type: "text", text: "中".repeat(300) }, { type: "toolCall", name: "read", arguments: { path: "x" } }] }),
-		entry("long", since + 4, textMessage("user", "x".repeat(4000))),
+		entry("later", since + 4, { role: "assistant", content: [{ type: "text", text: `${"a".repeat(600)}${"b".repeat(600)}` }, { type: "toolCall", name: "read", arguments: { path: "x".repeat(400) } }] }),
+		entry("ok-result", since + 4, { role: "toolResult", toolName: "read", isError: false, content: [{ type: "text", text: "fine output" }] }),
+		entry("bad-result", since + 4, { role: "toolResult", toolName: "read", isError: true, content: [{ type: "text", text: "ENOENT: missing\nstack line" }] }),
+		{ type: "message", id: "untimed", message: { role: "user", content: [{ type: "text", text: "no time" }] }, parentId: null },
+		entry("long", since + 5, textMessage("user", "y".repeat(9000))),
 		entry("after", until + 1, textMessage("user", "too new")),
 	]);
-	const input = dream.buildDreamInput(since, until);
-	assert.equal(input.summaries, 1);
-	assert.equal(input.entries, 1);
-	assert.ok(input.text.includes("中".repeat(200)));
-	assert.ok(!input.text.includes("中".repeat(201)));
-	assert.match(input.text, /tool_call read \{"path":"x"\}/);
-	assert.ok(!input.text.includes("obsolete summary"));
-	assert.equal(input.messages, 1);
-	assert.match(input.text, /latest summary/);
-	assert.ok(["too old", "relay", "reply", "too new"].every((text) => !input.text.includes(text)));
-	assert.ok(input.text.includes("x".repeat(4000)));
+	const { content, advance, more } = dream.dreamInput({}, since, until);
+	assert.equal(more, false);
+	assert.match(content, new RegExp(`^# Dream input\nRange: ${new Date(since + 1).toISOString()} → ${new Date(since + 5).toISOString()}\n\n## sessionFile=${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\n\n### entryId=forwarded · `));
+	assert.ok(content.includes("[pi-agents]: relay from another agent"));
+	assert.ok(content.includes(`### entryId=assistant · ${new Date(since + 2).toISOString()}\n[Assistant]: final answer`));
+	assert.ok(content.includes("[Summary]: latest summary"));
+	assert.ok(content.includes(`[Assistant]: ${"a".repeat(500)}\n\n[... 200 more characters truncated]\n\n${"b".repeat(500)}`));
+	assert.ok(content.includes(`[Assistant tool calls]: read(path="${"x".repeat(289)}\n\n[... `));
+	assert.ok(content.includes("[Tool result]: ENOENT: missing\n\n[... 11 more characters truncated]"));
+	assert.ok(content.includes("### entryId=untimed\n[User]: no time"));
+	assert.ok(content.includes(`[User]: ${"y".repeat(4000)}\n\n[... 1000 more characters truncated]\n\n${"y".repeat(4000)}`));
+	for (const left of ["too old", "hidden note", "obsolete summary", "private thought", "fine output", "too new"]) assert.ok(!content.includes(left), left);
+	// A success takes all of them to the last entry up to `until`.
+	assert.equal(advance[file], "long");
 });
 
 test("a dream process that exits without a result is shown by the session that started it", async () => {
@@ -212,7 +218,8 @@ test("a dream process that exits without a result is shown by the session that s
 	fs.writeFileSync(path.join(dreamDir, `${lastRun.id}.md`), 'Error: Model "x/y" not found\n');
 	spawned[1].listeners.exit();
 	assert.equal(appended.length, shown + 1);
-	assert.match(appended.at(-1).data.error, /Model "x\/y" not found/);
+	assert.match(appended.at(-1).data.text, /^Dream failed: .*Model "x\/y" not found · No changes · report: /);
+	assert.equal(appended.at(-1).data.failed, true);
 	assert.equal(JSON.parse(fs.readFileSync(statePath, "utf-8")).lastRun.noticed, true);
 	assert.equal(fs.existsSync(path.join(dreamDir, "lock")), false);
 });
@@ -228,31 +235,31 @@ test("dream settings validate types and report each invalid field", () => {
 	assert.equal(dream.readDreamSettings().model, "provider/model");
 });
 
-test("user-role text is never excluded by an agent-looking prefix", () => {
-	const since = Date.parse("2026-02-01T00:00:00Z");
-	writeSession(agentDir, "--normal-role--", "role.jsonl", "/w", [
-		entry("literal", since + 1, textMessage("user", '<agent-message>literal user text</agent-message>')),
-		entry("empty", since + 2, textMessage("user", "")),
-		entry("assistant-only", since + 3, textMessage("assistant", "assistant without a summary")),
-		entry("assistant-string", since + 4, { role: "assistant", content: "plain string assistant reply", timestamp: since + 4 }),
-	]);
-	const input = dream.buildDreamInput(since, since + 100);
-	assert.equal(input.messages, 2);
-	assert.equal(input.entries, 2);
-	assert.match(input.text, /literal user text/);
-	assert.match(input.text, /assistant without a summary/);
-	assert.match(input.text, /plain string assistant reply/);
+test("dream input past 200 KiB goes in runs that take each entry once, oldest first", () => {
+	const since = Date.parse("2026-03-01T00:00:00Z");
+	const file = writeSession(agentDir, "--budget--", "budget.jsonl", "/w", Array.from({ length: 30 }, (_, i) =>
+		entry(`big-${i}`, since + i + 1, textMessage("user", `${i} ${"x".repeat(10_000)}`))));
+	const first = dream.dreamInput({}, since, since + 100);
+	assert.equal(first.more, true);
+	assert.ok(!first.content.includes("Omitted"));
+	const second = dream.dreamInput(first.advance, since, since + 100);
+	assert.equal(second.more, false);
+	const ids = (content) => [...content.matchAll(/^### entryId=(big-\d+) /gm)].map((match) => match[1]);
+	assert.deepEqual([...ids(first.content), ...ids(second.content)], Array.from({ length: 30 }, (_, i) => `big-${i}`));
+	assert.equal(second.advance[file], "big-29");
+	// A cursor past everything leaves nothing to review.
+	assert.equal(dream.dreamInput(second.advance, since, since + 100).content, "# Dream input");
 });
 
-test("dream input keeps the newest items within 200 KiB and names what it leaves out", () => {
-	const since = Date.parse("2026-03-01T00:00:00Z");
-	writeSession(agentDir, "--budget--", "budget.jsonl", "/w", Array.from({ length: 30 }, (_, i) =>
-		entry(`big-${i}`, since + i + 1, textMessage("user", `${i} ${"x".repeat(10_000)}`))));
-	const { text, messages } = dream.buildDreamInput(since, since + 100);
-	assert.equal(messages, 20);
-	assert.ok(!text.includes("entryId=big-9 ") && text.includes("entryId=big-10 "));
-	assert.match(text, new RegExp(`^Omitted: the 10 oldest items, past the input limit; find them with tape\\(action='search', scope='all', end='${new Date(since + 11).toISOString()}'\\)\\.$`, "m"));
-	assert.ok(text.indexOf("entryId=big-10 ") < text.indexOf("entryId=big-29 "));
+test("an entry alone past 200 KiB is cut there, with Pi's mark", () => {
+	const since = Date.parse("2026-04-01T00:00:00Z");
+	writeSession(agentDir, "--huge--", "huge.jsonl", "/w", [
+		// 800 tool calls of 300 characters each: past 200 KiB however each is cut.
+		entry("huge", since + 1, { role: "assistant", content: Array.from({ length: 800 }, (_, i) => ({ type: "toolCall", name: "read", arguments: { path: `${i}`.padEnd(400, "z") } })) }),
+	]);
+	const { content } = dream.dreamInput({}, since, since + 100);
+	assert.ok(Buffer.byteLength(content) <= 200 * 1024 + 200);
+	assert.match(content, /\n\n\[\.\.\. \d+ more characters truncated\]$/);
 });
 
 test("a dream run that stops short of a complete report fails", async () => {
@@ -416,3 +423,53 @@ test("a second stale mutex reclaimer cannot evict the first winner", async () =>
 });
 
 test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));
+
+test("runs go on at once while entries remain, each with its own report, and a failure ends them without moving cursors", async () => {
+	const statePath = path.join(dreamDir, "state.json");
+	const since = Date.parse("2026-05-01T00:00:00Z");
+	const file = writeSession(agentDir, "--runs--", "runs.jsonl", "/w", Array.from({ length: 30 }, (_, i) =>
+		entry(`run-${i}`, since + i + 1, textMessage("user", `${i} ${"x".repeat(10_000)}`))));
+	// The trigger's first run, which holds the lock.
+	const trigger = (id) => fs.writeFileSync(path.join(dreamDir, "lock"), `${process.pid} ${iso(Date.now())} ${id}\n`) ?? fs.rmSync(path.join(dreamDir, "lock.mutex"), { recursive: true, force: true }) ?? fs.writeFileSync(statePath, JSON.stringify({ firstSince: iso(since), lastRun: { id, since: iso(since), startedAt: iso(since + 100), until: iso(since + 100), done: { reports: [], changed: [], suggestions: 0 } } }));
+	const ctx = { cwd: agentDir };
+	const run = async (answer) => {
+		const { lastRun } = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+		process.env.PI_TAPE_DREAM = "1";
+		try {
+			handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
+			const input = handlers.input({ type: "input", text: "Run the tape dream now.", source: "interactive" }, ctx);
+			handlers.agent_end({ type: "agent_end", messages: [answer] }, ctx);
+			await handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
+			handlers.session_shutdown({ type: "session_shutdown" }, ctx);
+			return { id: lastRun.id, input: input.text };
+		} finally {
+			delete process.env.PI_TAPE_DREAM;
+		}
+	};
+	const ok = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "## Changes\nNo changes\n## Suggestions\n- AGENTS.md: one" }] };
+	const taken = (input) => [...input.matchAll(/^### entryId=(run-\d+) /gm)].map((match) => match[1]);
+
+	trigger("runs-1");
+	const spawnedBefore = spawned.length;
+	const first = await run(ok);
+	let state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	assert.equal(spawned.length, spawnedBefore + 1, "the next run starts at once");
+	assert.equal(state.cursors[file], taken(first.input).at(-1));
+	assert.ok(fs.readFileSync(path.join(dreamDir, "lock"), "utf-8").trim().endsWith(state.lastRun.id), "the lock goes to the next run");
+	assert.notEqual(state.lastRun.id, first.id);
+	const second = await run(ok);
+	state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	assert.deepEqual([...taken(first.input), ...taken(second.input)], Array.from({ length: 30 }, (_, i) => `run-${i}`));
+	assert.equal(state.cursors[file], "run-29");
+	assert.equal(state.lastRun.text, `Dream: 2 runs · No changes · 2 suggestions · reports: ${path.join(dreamDir, `${first.id}.md`)} to ${second.id}.md`);
+
+	// A failed run moves no cursor and ends the runs.
+	trigger("runs-2");
+	const cursors = { [file]: "run-9" };
+	fs.writeFileSync(statePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(statePath, "utf-8")), cursors }));
+	const failed = await run({ role: "assistant", stopReason: "error", errorMessage: "overloaded", content: [] });
+	state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	assert.deepEqual(state.cursors, cursors);
+	assert.equal(state.lastRun.text, `Dream failed: overloaded · No changes · report: ${path.join(dreamDir, `${failed.id}.md`)}`);
+	assert.match(fs.readFileSync(path.join(dreamDir, `${failed.id}.md`), "utf-8"), /^Dream failed: overloaded\nNo changes\n/);
+});
