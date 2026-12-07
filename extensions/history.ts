@@ -7,7 +7,7 @@ import { Type, type Static } from "typebox";
 import { legacyVisibleEntryIds } from "./legacy.js";
 
 const KINDS = ["message", "tool_result", "tool_call", "compaction", "branch_summary", "custom"] as const;
-const SCOPES = ["branch", "session", "cwd", "all"] as const;
+const SCOPES = ["branch", "tree", "cwd", "all"] as const;
 export function stringEnum<const T extends readonly string[]>(values: T, options?: { description?: string }) {
 	return Type.Unsafe<T[number]>(StringEnum(values, options));
 }
@@ -16,7 +16,7 @@ export const historyParameterProperties = {
 	kinds: Type.Optional(Type.Array(stringEnum(KINDS), { description: "Entry kinds for search: message, tool_result, tool_call, compaction, branch_summary, or custom (default: message, tool_call, and tool_result)." })),
 	start: Type.Optional(Type.String({ description: "Inclusive start time for search: ISO timestamp or YYYY-MM-DD." })),
 	end: Type.Optional(Type.String({ description: "Inclusive end time for search: ISO timestamp or YYYY-MM-DD." })),
-	scope: Type.Optional(stringEnum(SCOPES, { description: "Scope for search (default: session). branch uses the current branch; session uses the current Session; cwd uses Sessions in the current working directory; all uses all Sessions." })),
+	scope: Type.Optional(stringEnum(SCOPES, { description: "Scope for search (default: branch). branch uses the current branch; tree uses the current Session's whole tree; cwd uses Sessions in the current working directory; all uses all Sessions." })),
 	entryId: Type.Optional(Type.String({ description: "Entry ID for view." })),
 	sessionFile: Type.Optional(Type.String({ description: "Session file of the entry for view (default: the current Session)." })),
 	around: Type.Optional(Type.Integer({ minimum: 0, maximum: 20, description: "Entries to list on each side of the entry for view (default: 0, max: 20)." })),
@@ -266,8 +266,8 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 		if (start !== undefined && end !== undefined && start > end) throw new Error("`start` must be before or equal to `end`.");
 		const kinds = params.kinds ?? ["message", "tool_call", "tool_result"];
 		if (!kinds.length || kinds.some(kind => !KINDS.includes(kind))) throw new Error("`kinds` must contain supported entry kinds.");
-		const scope = params.scope ?? "session";
-		if (!SCOPES.includes(scope)) throw new Error("`scope` must be branch, session, cwd, or all.");
+		const scope = params.scope ?? "branch";
+		if (!SCOPES.includes(scope)) throw new Error("`scope` must be branch, tree, cwd, or all.");
 		const offset = integer(params.offset, "offset", 0, 0);
 		const limit = integer(params.limit, "limit", 1, 10);
 		if (!exclusions) {
@@ -304,7 +304,7 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 				}
 			}
 		};
-		if (scope === "session" || scope === "branch") scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
+		if (scope === "tree" || scope === "branch") scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
 		else for (const file of sessionFiles(sessionDirs(), resolvedCurrentFile, signal)) {
 			aborted(signal);
 			const isCurrent = !!resolvedCurrentFile && file === resolvedCurrentFile;

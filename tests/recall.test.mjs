@@ -154,7 +154,7 @@ test("scan resolves currentFile once per search instead of per entry", async (t)
 	}));
 	const manyCtx = makeCtx({ cwd, sessionFile: closedSessionFile, sessionDir: customSessionDir, branch: manyEntries, entries: manyEntries });
 	const realpathMock = t.mock.method(fs.realpathSync, "native");
-	const search = await executeHistory({ action: "search", query: "batch-realpath-marker", scope: "session" }, undefined, manyCtx, { entryIds: new Set(), entries: [] });
+	const search = await executeHistory({ action: "search", query: "batch-realpath-marker", scope: "tree" }, undefined, manyCtx, { entryIds: new Set(), entries: [] });
 	assert.equal(search.details.total, 20);
 	assert.equal(realpathMock.mock.calls.length, 1);
 });
@@ -193,3 +193,13 @@ test("opened session outside the default store keeps its sibling sessions search
 });
 
 test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));
+
+test("search defaults to the current branch; tree takes in every branch of the Session", async () => {
+	const at = (id, text, parentId = null) => ({ type: "message", id, parentId, timestamp: "2026-08-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text }], timestamp: 1 } });
+	const root = at("root", "branch-scope marker on both"), kept = at("kept", "branch-scope marker kept", "root"), left = at("left", "branch-scope marker abandoned", "root");
+	const ctx = makeCtx({ cwd: "/work", branch: [root, kept], entries: [root, left, kept] });
+	const ids = async (scope) => (await executeHistory({ action: "search", query: "branch-scope marker", scope }, undefined, ctx, { entryIds: new Set(), entries: [] })).details.results.map((item) => item.entryId).sort();
+	assert.deepEqual(await ids(undefined), ["kept", "root"]);
+	assert.deepEqual(await ids("tree"), ["kept", "left", "root"]);
+	await assert.rejects(ids("session"), /`scope` must be branch, tree, cwd, or all\./);
+});

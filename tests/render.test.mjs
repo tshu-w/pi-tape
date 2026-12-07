@@ -165,7 +165,7 @@ test("only the long-line warning is highlighted, not the page-file continuation"
 test("integrated search excludes current context and keeps historical previews and navigation", async () => {
 	const historic = Array.from({ length: 8 }, (_, i) => entry(`historical-${i}`, "[Showing example]\n[Line example]"));
 	const live = entry("live", "example still in context");
-	const args = { action: "search", query: "example", limit: 6 };
+	const args = { action: "search", query: "example", limit: 6, scope: "tree" };
 	const response = await tools.tape.execute("search", args, undefined, undefined, makeCtx({ cwd: "/work", branch: [live], entries: [...historic, live] }));
 	assert.equal(response.details.total, 8);
 	assert.equal(response.details.results.some(item => item.entryId === live.id), false);

@@ -87,15 +87,15 @@ test("disk v1 anchors survive resume, yield to a saved native compaction, and ca
 	assert.match(JSON.stringify(after), /Native replacement summary/);
 
 	const recall = params => fresh.tools.tape.execute("recall", params, undefined, undefined, loadedCtx);
-	const oldSearch = await recall({ action: "search", query: "Old persisted history", kinds: ["message"], scope: "session" });
+	const oldSearch = await recall({ action: "search", query: "Old persisted history", kinds: ["message"], scope: "tree" });
 	assert.deepEqual(oldSearch.details.results.map(item => item.entryId), [oldMessageId]);
 	const oldView = await recall({ action: "view", entryId: oldMessageId });
 	assert.ok(oldView.content[0].text.endsWith(oldText), "folded original text remains readable after compaction and resume");
-	const anchorSearch = await recall({ action: "search", query: "Summary of latest", kinds: ["compaction"], scope: "session" });
+	const anchorSearch = await recall({ action: "search", query: "Summary of latest", kinds: ["compaction"], scope: "tree" });
 	assert.deepEqual(anchorSearch.details.results.map(item => [item.entryId, item.kind]), [[latestAnchorId, "compaction"]]);
 	const anchorView = await recall({ action: "view", entryId: latestAnchorId });
 	assert.ok(anchorView.content[0].text.endsWith("Summary of latest."));
-	const nativeSearch = await recall({ action: "search", query: "Native replacement summary", kinds: ["compaction"], scope: "session" });
+	const nativeSearch = await recall({ action: "search", query: "Native replacement summary", kinds: ["compaction"], scope: "tree" });
 	assert.deepEqual(nativeSearch.details.results.map(item => item.entryId), [compactId], "current compaction summaries remain searchable");
 	const nativeView = await recall({ action: "view", entryId: compactId });
 	assert.ok(nativeView.content[0].text.endsWith("Native replacement summary."));

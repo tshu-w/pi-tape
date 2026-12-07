@@ -77,7 +77,7 @@ Compact context and search history
 - `kinds`: Entry kinds for search: message, tool_result, tool_call, compaction, branch_summary, or custom (default: message, tool_call, and tool_result).
 - `start`: Inclusive start time for search: ISO timestamp or YYYY-MM-DD.
 - `end`: Inclusive end time for search: ISO timestamp or YYYY-MM-DD.
-- `scope`: Scope for search (default: session). branch uses the current branch; session uses the current Session; cwd uses Sessions in the current working directory; all uses all Sessions.
+- `scope`: Scope for search (default: branch). branch uses the current branch; tree uses the current Session's whole tree; cwd uses Sessions in the current working directory; all uses all Sessions.
 - `entryId`: Entry ID for view.
 - `sessionFile`: Session file of the entry for view (default: the current Session).
 - `around`: Entries to list on each side of the entry for view (default: 0, max: 20).
