@@ -169,7 +169,11 @@ test("invalid entry timestamps degrade safely without breaking cross-session sea
 	try {
 		const search = await executeHistory({ action: "search", query: "bad-ts-marker", scope: "all" }, undefined, ctx, { entryIds: new Set(), entries: [] });
 		assert.deepEqual(search.details.results.map(r => r.entryId), ["good-ts-entry", "bad-ts-entry"]);
-		assert.equal(search.details.results[1].timestamp, "1970-01-01T00:00:00.000Z");
+		// No invented time: none in the details or the row, and none matches a time range.
+		assert.equal(search.details.results[1].timestamp, undefined);
+		assert.match(search.content[0].text, /^bad-ts-entry  user\n/m);
+		const ranged = await executeHistory({ action: "search", query: "bad-ts-marker", scope: "all", end: "2026-12-31" }, undefined, ctx, { entryIds: new Set(), entries: [] });
+		assert.deepEqual(ranged.details.results.map(r => r.entryId), ["good-ts-entry"]);
 	} finally {
 		fs.rmSync(badTimestampFile, { force: true });
 	}

@@ -19,6 +19,8 @@ const LOCK_MUTEX_STALE_MS = 10_000;
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const RUNS_KEPT = 30;
 const MAX_TURNS = 50;
+/** Most of the input a run gets; older items past it are left out. */
+const INPUT_BYTES = 200 * 1024;
 const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DREAM_REQUEST = "Run the tape dream now.";
 
@@ -427,13 +429,22 @@ export function buildDreamInput(sinceMs: number, untilMs: number): { text: strin
 			items.push({ time, kind, block: `${head}\n${text}\n` });
 		}
 	}
-	items.sort((a, b) => a.time - b.time);
+	// As pi-domo's: the newest items, as many as the input limit holds, oldest first; one alone past it is cut.
+	items.sort((a, b) => b.time - a.time);
+	let [kept, bytes] = [0, 0];
+	while (kept < items.length && (bytes += Buffer.byteLength(items[kept].block) + 2) <= INPUT_BYTES) kept++;
+	if (!kept && items.length) (items[0].block = `${Buffer.from(items[0].block).subarray(0, INPUT_BYTES).toString("utf8")}\n[cut at the input limit]\n`), (kept = 1);
+	const omitted = items.length - kept;
+	items.splice(kept);
+	items.reverse();
 	const summaries = items.filter((item) => item.kind === "summary").length;
 	const messages = items.filter((item) => item.kind === "user").length;
 	const entries = items.length - summaries - messages;
-	const header = ["# Tape dream input",
+	const header = ["# Dream input",
 		`Range: ${new Date(sinceMs).toISOString()} → ${new Date(untilMs).toISOString()}`,
-		`Items: ${summaries} summaries, ${messages} user messages, ${entries} entries`].join("\n");
+		`Items: ${summaries} summaries, ${messages} user messages, ${entries} entries`,
+		...(omitted ? [`Omitted: the ${omitted} oldest items, past the input limit; find them with tape(action='search', scope='all', end='${new Date(items[0].time).toISOString()}').`] : []),
+	].join("\n");
 	return { text: [header, ...items.map((item) => item.block)].join("\n\n"), summaries, messages, entries };
 }
 
@@ -522,7 +533,7 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 	if (!run.finishedAt && (run.pid ? processAlive(run.pid) : lockIsFresh(now))) return;
 
 	const notice: DreamNotice = {
-		summary: run.finishedAt ? summarize(run.files?.length ?? 0, run.suggestions?.length ?? 0) : "",
+		summary: run.finishedAt ? summarize(run.files?.length ?? 0, run.error ? 0 : run.suggestions?.length ?? 0) : "",
 		report: reportPath(run.id),
 	};
 	if (!run.finishedAt) {
@@ -546,7 +557,7 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 export function registerDreamRenderer(pi: ExtensionAPI): void {
 	pi.registerEntryRenderer?.(ENTRY_TYPE, (entry, _options, theme) => {
 		const data = entry.data as DreamNotice;
-		const parts = [data.error ? theme.fg("error", `Failed: ${data.error.replace(/\s*\n\s*/g, " ")}`) : data.summary, ...(data.report ? [`report: ${data.report}`] : [])];
+		const parts = [data.error ? theme.fg("error", `Failed: ${data.error.replace(/\s*\n\s*/g, " ")}`) : data.summary, ...(data.error && data.summary ? [data.summary] : []), ...(data.report ? [`report: ${data.report}`] : [])];
 		return new Text(`${theme.bold("Dream")}: ${parts.join(" · ")}`, 1, 0);
 	});
 }
@@ -666,10 +677,11 @@ export function dreamAgentEnd(event: AgentEndEvent): void {
 	if (!activeRun) return;
 	const last = [...event.messages].reverse().find((message) => message?.role === "assistant");
 	// A retry ends with another agent_end, so only the last attempt counts.
-	activeRun.error = !last ? "the dream run ended without an assistant reply" : last.stopReason === "error" || last.stopReason === "aborted"
-		? last.errorMessage || `model run ${last.stopReason}`
-		: undefined;
 	activeRun.report = (last?.content ?? []).filter((part) => part?.type === "text").map((part) => part.text).join("\n");
+	// As pi-domo's: only a run that stops normally with a report succeeds.
+	activeRun.error = !last ? "the run ended without an answer" : last.stopReason === "error" || last.stopReason === "aborted"
+		? last.errorMessage || `model run ${last.stopReason}`
+		: last.stopReason !== "stop" || !activeRun.report.trim() ? "the run ended without a complete report" : undefined;
 	if (activeRun.turnLimit) activeRun.error = "the run ended turn_limit";
 }
 
@@ -689,8 +701,6 @@ export function dreamSessionShutdown(): void {
 	const run = activeRun;
 	activeRun = null;
 	if (!run.settled && !run.turnLimit) run.error = "the dream run was interrupted";
-	// As pi-domo's: a failed run's report starts with its error.
-	if (run.error) fs.writeFileSync(reportPath(run.id), `Failed: ${run.error}\n\n${readOptional(reportPath(run.id)) ?? ""}`);
 	const files: DreamFileChange[] = [];
 	for (const [target, original] of run.originals) {
 		const current = readOptional(target);
@@ -704,6 +714,12 @@ export function dreamSessionShutdown(): void {
 		fs.rmSync(backupDir(run.id), { recursive: true, force: true });
 	}
 	fs.rmSync(run.inputDir, { recursive: true, force: true });
+	// As pi-domo's: a failed run's report starts with its error and what it changed, and says where memory before it is.
+	if (run.error) {
+		const answer = readOptional(reportPath(run.id)) ?? "";
+		const before = fs.existsSync(backupDir(run.id)) ? `\nMemory before the run: ${backupDir(run.id)}` : "";
+		fs.writeFileSync(reportPath(run.id), `Failed: ${run.error}\n${summarize(files.length, 0)}${before}\n${answer && `\n${answer}`}`);
+	}
 	const finishedAt = new Date().toISOString();
 	updateRun(run.id, (current) => {
 		const common = {

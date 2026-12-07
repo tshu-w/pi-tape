@@ -100,7 +100,7 @@ Compacting the context after this turn.
   sessionFile: ~/<file>
 ```
 
-`<label>` names the entry: `user` or `assistant` for a message, `tool_call <tool>` or `tool_result <tool>` for a tool step, and otherwise its kind. `<preview>` is one line of up to 200 characters, with each run of whitespace (including newlines) collapsed to one space. It is taken near the match, or from the start when there is no query, and shows `…` at a cut end. `sessionFile` appears for scope `cwd` and `all`.
+`<label>` names the entry: `user` or `assistant` for a message, `tool_call <tool>` or `tool_result <tool>` for a tool step, and otherwise its kind. `<preview>` is one line of up to 200 characters, with each run of whitespace (including newlines) collapsed to one space. It is taken near the match, or from the start when there is no query, and shows `…` at a cut end. `sessionFile` appears for scope `cwd` and `all`. An entry with no valid recorded time shows none, sorts as the oldest, and is left out when `start` or `end` is given.
 
 When more results remain, `search` appends:
 
@@ -216,7 +216,13 @@ Dream reads entries recorded since the last successful run started, oldest first
 - Every user message in full.
 - After that summary, assistant text up to 600 bytes and one line per tool call.
 
-Dream uses only `read`, `write`, `edit`, and `tape`, edits only the memory directory, and backs up each file before its first edit. Changes proposed for other files go into the report as suggestions. Dream's final answer is saved as the report. A run stops after 50 tool rounds and fails with `the run ended turn_limit`. A failed run's report starts with `Failed: <error>`. The first interactive session that goes idle after the run shows the notice (§7). Only a run whose agent finishes without error counts as successful.
+The items fill at most 200 KiB, the newest kept and sent oldest first; a single item past it is cut. When items are left out, the input header says:
+
+```text
+Omitted: the <n> oldest items, past the input limit; find them with tape(action='search', scope='all', end='<time of the oldest item kept>').
+```
+
+Dream uses only `read`, `write`, `edit`, and `tape`, edits only the memory directory, and backs up each file before its first edit. Changes proposed for other files go into the report as suggestions. Dream's final answer is saved as the report. A run stops after 50 tool rounds and fails with `the run ended turn_limit`. A failed run's report starts with `Failed: <error>`, a line on what it changed, and `Memory before the run: <backup directory>` when it changed something, then its answer. The first interactive session that goes idle after the run shows the notice (§7). Only a run that settles with a normal stop and a nonempty report counts as successful; otherwise it fails with `the run ended without a complete report`, or `the run ended without an answer` when there is no reply.
 
 Dream stores reports and backups for the last 30 runs in `<agent-dir>/tape/dream/`. A lock prevents a second run from starting; Dream ignores locks older than two hours.
 
@@ -265,4 +271,4 @@ The Dream notice is a one-line entry outside the model's context:
 Dream: <summary> · report: <path>
 ```
 
-`Dream` is bold. `<summary>` is `<n> files changed`, or `No changes`, then ` · <n> suggestions` when the report suggests changes to other files; a count of one is singular, as in `1 file changed · 1 suggestion`. A failed run shows `Failed: <error>` as its summary.
+`Dream` is bold. `<summary>` is `<n> files changed`, or `No changes`, then ` · <n> suggestions` when the report suggests changes to other files; a count of one is singular, as in `1 file changed · 1 suggestion`. A failed run shows `Failed: <error>` before the summary of what it changed, without suggestions.

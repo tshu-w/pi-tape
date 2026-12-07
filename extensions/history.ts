@@ -34,7 +34,7 @@ export type HistoryParams = Static<typeof historySchema>;
 export interface HistoryExclusions { entryIds: Set<string>; entries: SessionProjection["entries"] }
 interface Item {
 	entryId: string;
-	timestamp: string;
+	timestamp?: string;
 	kind: Kind;
 	role: string;
 	toolName?: string;
@@ -67,12 +67,15 @@ function textContent(content: any, calls = false): string {
 		return "";
 	}).filter(Boolean).join("\n\n");
 }
-function isoTimestamp(value: unknown): string {
-	const date = typeof value === "string" || typeof value === "number" ? new Date(value) : new Date(0);
-	return Number.isNaN(date.getTime()) ? new Date(0).toISOString() : date.toISOString();
+/** An entry's time as an ISO string; none when missing or invalid, as pi-domo's. */
+function isoTimestamp(value: unknown): string | undefined {
+	if (typeof value !== "string" && typeof value !== "number") return undefined;
+	const date = new Date(value);
+	return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 function items(entry: any, sessionFile?: string): Item[] {
-	const base = { entryId: entry.id, timestamp: isoTimestamp(entry.timestamp), sessionFile };
+	const timestamp = isoTimestamp(entry.timestamp);
+	const base = { entryId: entry.id, ...(timestamp !== undefined && { timestamp }), sessionFile };
 	const anchor = entry.message?.details?.tapeAnchor;
 	if (anchor?.version === 1 && typeof anchor.summary === "string") return [{ ...base, kind: "compaction", role: "compaction", text: anchor.summary }];
 	if (entry.type === "compaction" || entry.type === "branch_summary") return [{ ...base, kind: entry.type, role: entry.type, text: entry.summary ?? "" }];
@@ -93,7 +96,8 @@ function items(entry: any, sessionFile?: string): Item[] {
 }
 function header(item: Item): string {
 	const label = item.kind === "message" ? item.role : item.kind === "tool_call" || item.kind === "tool_result" ? `${item.kind} ${item.toolName}` : item.kind;
-	return `${item.entryId}  ${label}  ${item.timestamp.slice(0, 16).replace("T", " ")}`;
+	// Without a recorded time, none shown.
+	return `${item.entryId}  ${label}${item.timestamp ? `  ${item.timestamp.slice(0, 16).replace("T", " ")}` : ""}`;
 }
 function preview(text: string, term?: string): string {
 	const collapsed = text.replace(/\s+/gu, " ").trim();
@@ -295,8 +299,8 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 				for (const item of items(entry, file)) {
 					if (isCurrent && item.kind !== "compaction" && excludedRecords.get(entry.id)?.has(recordKey(item))) continue;
 					if (!kinds.includes(item.kind)) continue;
-					const timestamp = Date.parse(item.timestamp);
-					if (start !== undefined && timestamp < start || end !== undefined && timestamp > end) continue;
+					const timestamp = item.timestamp === undefined ? undefined : Date.parse(item.timestamp);
+					if ((start !== undefined || end !== undefined) && (timestamp === undefined || start !== undefined && timestamp < start || end !== undefined && timestamp > end)) continue;
 					const terms = query.find(group => group.every(term => item.text.toLowerCase().includes(term)));
 					if (query.length && !terms) continue;
 					matches.push({ item, term: terms?.[0] });
@@ -315,7 +319,8 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 			const parsed = isCurrent ? { cwd: ctx.cwd, entries: currentEntries } : parsedSession(file, signal);
 			if (parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd)) scan(parsed.entries, file, isCurrent);
 		}
-		matches.sort((a, b) => b.item.timestamp.localeCompare(a.item.timestamp));
+		// One without a time sorts as the oldest.
+		matches.sort((a, b) => (b.item.timestamp ?? "").localeCompare(a.item.timestamp ?? ""));
 		const seen = new Set<string>();
 		const unique = matches.filter(({ item }) => {
 			const key = `${item.entryId}\0${item.kind}\0${item.timestamp}`;

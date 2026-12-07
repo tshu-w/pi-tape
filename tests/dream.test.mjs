@@ -98,7 +98,7 @@ test("a dream run edits only memory files and the next startup shows its diff on
 		fs.writeFileSync(index, "- new\n- see topic.md\n");
 		fs.writeFileSync(path.join(memory, "topic.md"), "details\n");
 		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "overloaded", content: [] }] }, ctx);
-		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "## Changes\n- MEMORY.md: merged\n## Suggestions\n- AGENTS.md: keep a shared rule to avoid repetition\n  - evidence: e1" }] }] }, ctx);
+		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "## Changes\n- MEMORY.md: merged\n## Suggestions\n- AGENTS.md: keep a shared rule to avoid repetition\n  - evidence: e1" }] }] }, ctx);
 		handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
 		handlers.session_shutdown({ type: "session_shutdown" }, ctx);
 	} finally {
@@ -169,7 +169,7 @@ test("a dream run that reaches 50 tool rounds stops and fails with the turn limi
 	const state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
 	assert.equal(state.lastSuccess, lastSuccess);
 	assert.equal(state.lastRun.error, "the run ended turn_limit");
-	assert.equal(fs.readFileSync(path.join(dreamDir, "limited.md"), "utf-8"), "Failed: the run ended turn_limit\n\npartial report\n");
+	assert.equal(fs.readFileSync(path.join(dreamDir, "limited.md"), "utf-8"), "Failed: the run ended turn_limit\nNo changes\n\npartial report\n");
 });
 
 test("dream input keeps latest summaries, all user messages, and later assistant entries", () => {
@@ -244,11 +244,47 @@ test("user-role text is never excluded by an agent-looking prefix", () => {
 	assert.match(input.text, /plain string assistant reply/);
 });
 
+test("dream input keeps the newest items within 200 KiB and names what it leaves out", () => {
+	const since = Date.parse("2026-03-01T00:00:00Z");
+	writeSession(agentDir, "--budget--", "budget.jsonl", "/w", Array.from({ length: 30 }, (_, i) =>
+		entry(`big-${i}`, since + i + 1, textMessage("user", `${i} ${"x".repeat(10_000)}`))));
+	const { text, messages } = dream.buildDreamInput(since, since + 100);
+	assert.equal(messages, 20);
+	assert.ok(!text.includes("entryId=big-9 ") && text.includes("entryId=big-10 "));
+	assert.match(text, new RegExp(`^Omitted: the 10 oldest items, past the input limit; find them with tape\\(action='search', scope='all', end='${new Date(since + 11).toISOString()}'\\)\\.$`, "m"));
+	assert.ok(text.indexOf("entryId=big-10 ") < text.indexOf("entryId=big-29 "));
+});
+
+test("a dream run that stops short of a complete report fails", async () => {
+	const statePath = path.join(dreamDir, "state.json");
+	const lastSuccess = "2026-12-01T00:00:00.000Z";
+	for (const [id, message, error] of [
+		["cut", { role: "assistant", stopReason: "length", content: [{ type: "text", text: "## Changes" }] }, "the run ended without a complete report"],
+		["empty", { role: "assistant", stopReason: "stop", content: [{ type: "text", text: " " }] }, "the run ended without a complete report"],
+	]) {
+		fs.writeFileSync(statePath, JSON.stringify({ lastSuccess, lastRun: { id, since: lastSuccess, startedAt: iso(Date.now()), noticed: false } }));
+		process.env.PI_TAPE_DREAM = "1";
+		try {
+			handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
+			handlers.agent_end({ type: "agent_end", messages: [message] }, { cwd: agentDir });
+			await handlers.agent_settled({ type: "agent_settled", aborted: false }, { cwd: agentDir });
+			handlers.session_shutdown({ type: "session_shutdown" }, { cwd: agentDir });
+		} finally {
+			delete process.env.PI_TAPE_DREAM;
+		}
+		const state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+		assert.equal(state.lastSuccess, lastSuccess);
+		assert.equal(state.lastRun.error, error);
+	}
+});
+
 test("no-change and failed notices are one line with the report link", () => {
 	const theme = { bold: (text) => text, fg: (_color, text) => text };
 	for (const [data, line] of [
 		[{ summary: "No changes", report: "/report.md" }, " Dream: No changes · report: /report.md"],
 		[{ summary: "", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · report: /report.md"],
+		[{ summary: "1 file changed", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · 1 file changed · report: /report.md"],
+		[{ summary: "1 file changed", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · 1 file changed · report: /report.md"],
 	]) {
 		assert.deepEqual(entryRenderers["tape-dream"]({ data }, { expanded: false }, theme).render(200).map((text) => text.trimEnd()).filter(Boolean), [line]);
 	}
