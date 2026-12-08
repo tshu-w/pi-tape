@@ -283,4 +283,4 @@ Dream: <n> runs · <changes> · reports: <first path> to <last file name>
 Dream failed: <error> · <changes> · report: <path>
 ```
 
-`<changes>` is `<n> files changed` across the runs, or `No changes`, then ` · <n> suggestions` when the reports suggest changes to other files, not after a failure; a count of one is singular, as in `1 file changed · 1 suggestion`. A failed notice shows in the error color.
+`<changes>` is `<n> files changed` across the runs, or `no changes`, then ` · <n> suggestions` when the reports suggest changes to other files, not after a failure; a count of one is singular, as in `1 file changed · 1 suggestion`. A failed notice shows in the error color.

@@ -613,7 +613,7 @@ function follow(id: string, onExit: () => void): void {
 }
 
 const counted = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
-const changedText = (files: number) => (files ? `${counted(files, "file")} changed` : "No changes");
+const changedText = (files: number) => (files ? `${counted(files, "file")} changed` : "no changes");
 /** What a trigger's runs did, with the last. */
 const add = (done: Done | undefined, last: Done): Done => ({ reports: [...(done?.reports ?? []), ...last.reports], changed: [...new Set([...(done?.changed ?? []), ...last.changed])], suggestions: (done?.suggestions ?? 0) + last.suggestions });
 
@@ -841,7 +841,7 @@ export function dreamSessionShutdown(): void {
 	if (error !== undefined) {
 		const answer = readOptional(reportPath(id)) ?? "";
 		const before = fs.existsSync(backupDir(id)) ? `\nMemory before the run: ${backupDir(id)}` : "";
-		fs.writeFileSync(reportPath(id), `Dream failed: ${error}\n${changedText(changed.length)}${before}\n${answer && `\n${answer}`}`);
+		fs.writeFileSync(reportPath(id), `Dream failed: ${error}\n${changed.length ? changedText(changed.length) : "No changes"}${before}\n${answer && `\n${answer}`}`);
 	}
 	const done = add(run.run.done, { reports: [reportPath(id)], changed, suggestions: error === undefined ? suggestionsFor(run.report ?? "").length : 0 });
 	const succeeded = error === undefined;

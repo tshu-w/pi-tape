@@ -218,7 +218,7 @@ test("a dream process that exits without a result is shown by the session that s
 	fs.writeFileSync(path.join(dreamDir, `${lastRun.id}.md`), 'Error: Model "x/y" not found\n');
 	spawned[1].listeners.exit();
 	assert.equal(appended.length, shown + 1);
-	assert.match(appended.at(-1).data.text, /^Dream failed: .*Model "x\/y" not found · No changes · report: /);
+	assert.match(appended.at(-1).data.text, /^Dream failed: .*Model "x\/y" not found · no changes · report: /);
 	assert.equal(appended.at(-1).data.failed, true);
 	assert.equal(JSON.parse(fs.readFileSync(statePath, "utf-8")).lastRun.noticed, true);
 	assert.equal(fs.existsSync(path.join(dreamDir, "lock")), false);
@@ -288,7 +288,7 @@ test("a dream run that stops short of a complete report fails", async () => {
 test("no-change and failed notices are one line with the report link", () => {
 	const theme = { bold: (text) => text, fg: (_color, text) => text };
 	for (const [data, line] of [
-		[{ summary: "No changes", report: "/report.md" }, " Dream: No changes · report: /report.md"],
+		[{ summary: "no changes", report: "/report.md" }, " Dream: no changes · report: /report.md"],
 		[{ summary: "", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · report: /report.md"],
 		[{ summary: "1 file changed", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · 1 file changed · report: /report.md"],
 		[{ summary: "1 file changed", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · 1 file changed · report: /report.md"],
@@ -461,7 +461,7 @@ test("runs go on at once while entries remain, each with its own report, and a f
 	state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
 	assert.deepEqual([...taken(first.input), ...taken(second.input)], Array.from({ length: 30 }, (_, i) => `run-${i}`));
 	assert.equal(state.cursors[file], "run-29");
-	assert.equal(state.lastRun.text, `Dream: 2 runs · No changes · 2 suggestions · reports: ${path.join(dreamDir, `${first.id}.md`)} to ${second.id}.md`);
+	assert.equal(state.lastRun.text, `Dream: 2 runs · no changes · 2 suggestions · reports: ${path.join(dreamDir, `${first.id}.md`)} to ${second.id}.md`);
 
 	// A failed run moves no cursor and ends the runs.
 	trigger("runs-2");
@@ -470,6 +470,6 @@ test("runs go on at once while entries remain, each with its own report, and a f
 	const failed = await run({ role: "assistant", stopReason: "error", errorMessage: "overloaded", content: [] });
 	state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
 	assert.deepEqual(state.cursors, cursors);
-	assert.equal(state.lastRun.text, `Dream failed: overloaded · No changes · report: ${path.join(dreamDir, `${failed.id}.md`)}`);
+	assert.equal(state.lastRun.text, `Dream failed: overloaded · no changes · report: ${path.join(dreamDir, `${failed.id}.md`)}`);
 	assert.match(fs.readFileSync(path.join(dreamDir, `${failed.id}.md`), "utf-8"), /^Dream failed: overloaded\nNo changes\n/);
 });
