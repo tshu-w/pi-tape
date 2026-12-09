@@ -114,7 +114,7 @@ test("semantic errors and cancellation reject; empty matches succeed", async () 
 		[{ action: "view", entryId: "body", offset: 2 }, /`offset`.*beyond end/],
 	]) await assert.rejects(execute(params, [entry("body", "body")]), pattern);
 	const controller = new AbortController(); controller.abort();
-	await assert.rejects(execute({ action: "search", query: "x" }, [], new Set(), controller.signal), /Operation aborted/);
+	await assert.rejects(execute({ action: "search", query: "x" }, [], new Set(), controller.signal), /Operation cancelled\./);
 	assert.equal((await execute({ action: "search", query: "none" })).content[0].text, "No matching entries.");
 });
 

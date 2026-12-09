@@ -151,7 +151,7 @@ No entry <entryId> in this Session.
 No entry <entryId> in <sessionFile>.
 ```
 
-A cancelled call fails with Pi's `Operation aborted`. Invalid parameters fail with a message naming the parameter, such as `` `around` requires `entryId`. ``.
+A cancelled call fails with `Operation cancelled.`. Invalid parameters fail with a message naming the parameter, such as `` `around` requires `entryId`. ``.
 
 ## 4. Memory
 

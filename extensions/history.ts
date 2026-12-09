@@ -48,7 +48,7 @@ export type TapeToolDetails =
 	| { entryId: string; sessionFile?: string; offset: number; limit: number | null; totalLines: number; shownLines: number; truncation?: TruncationResult; fullOutputPath?: string }
 	| Record<string, never>;
 function aborted(signal?: AbortSignal) {
-	if (signal?.aborted) throw new Error("Operation aborted");
+	if (signal?.aborted) throw new Error("Operation cancelled.");
 }
 function resolved(file: string): string {
 	try { return fs.realpathSync.native(file); } catch { return path.resolve(file); }
