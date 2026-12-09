@@ -14,7 +14,8 @@
 	"type": "module",
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json",
-		"test": "npm run typecheck && node tests/run.mjs --test tests/*.test.mjs"
+		"test": "npm run typecheck && node tests/run.mjs --test tests/*.test.mjs",
+		"test:min-pi": "node scripts/test-min-pi.mjs"
 	},
 	"pi": {
 		"extensions": [
@@ -22,10 +23,10 @@
 		]
 	},
 	"peerDependencies": {
-		"@earendil-works/pi-agent-core": "*",
-		"@earendil-works/pi-ai": ">=1.0.0",
+		"@earendil-works/pi-agent-core": ">=1.1.0",
+		"@earendil-works/pi-ai": ">=1.1.0",
 		"@earendil-works/pi-coding-agent": ">=1.1.0",
-		"@earendil-works/pi-tui": "*",
+		"@earendil-works/pi-tui": ">=1.1.0",
 		"typebox": "*"
 	},
 	"devDependencies": {

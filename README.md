@@ -44,6 +44,14 @@ The notice is one line: how many runs, if more than one, how many memory files c
 
 See the [specification](docs/SPEC.md) for the full behavior and configuration.
 
+## Development
+
+```bash
+npm install && npm test && npm run test:min-pi
+```
+
+`npm run test:min-pi` runs the tests and the type check again against the lowest Pi that `peerDependencies` allow, in a temporary copy, leaving `node_modules` and the lock file as they are; a change passes when both runs pass.
+
 ## License
 
 [AGPL-3.0](LICENSE)
