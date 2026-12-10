@@ -113,9 +113,9 @@ function preview(text: string, term?: string): string {
 function row(item: Item, term?: string, showFile = false): string {
 	return `${header(item)}\n  ${preview(item.text, term)}${showFile && item.sessionFile ? `\n  sessionFile: ${displayPath(item.sessionFile)}` : ""}`;
 }
-function readSessionHeader(file: string, signal?: AbortSignal): { hasHeader: boolean; cwd?: string } | undefined {
-	let fd: number;
-	try { fd = fs.openSync(file, "r"); } catch (error: any) {
+async function readSessionHeader(file: string, signal?: AbortSignal): Promise<{ hasHeader: boolean; cwd?: string } | undefined> {
+	let handle: fs.promises.FileHandle;
+	try { handle = await fs.promises.open(file, "r"); } catch (error: any) {
 		if (error.code === "ENOENT") return undefined;
 		throw error;
 	}
@@ -126,7 +126,7 @@ function readSessionHeader(file: string, signal?: AbortSignal): { hasHeader: boo
 		let line: string | undefined;
 		while (total < 65536) {
 			aborted(signal);
-			const bytes = fs.readSync(fd, chunk, 0, chunk.length, null);
+			const { bytesRead: bytes } = await handle.read(chunk, 0, chunk.length, null);
 			if (bytes === 0) {
 				line = parts.length ? Buffer.concat(parts, total).toString("utf8") : "";
 				break;
@@ -148,15 +148,16 @@ function readSessionHeader(file: string, signal?: AbortSignal): { hasHeader: boo
 		if (entry?.type === "session") return { hasHeader: true, cwd: entry.cwd };
 		return { hasHeader: false };
 	} finally {
-		fs.closeSync(fd);
+		await handle.close();
 	}
 }
-function parsedSession(file: string, signal?: AbortSignal): { cwd?: string; entries: any[] } | undefined {
+async function parsedSession(file: string, signal?: AbortSignal): Promise<{ cwd?: string; entries: any[] } | undefined> {
 	let raw: string;
-	try { raw = fs.readFileSync(file, "utf8"); } catch (error: any) {
+	try { raw = await fs.promises.readFile(file, "utf8"); } catch (error: any) {
 		if (error.code === "ENOENT") return undefined;
 		throw error;
 	}
+	aborted(signal);
 	const entries: any[] = [];
 	let cwd: string | undefined;
 	for (const line of raw.split("\n")) {
@@ -313,10 +314,10 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 			aborted(signal);
 			const isCurrent = !!resolvedCurrentFile && file === resolvedCurrentFile;
 			if (!isCurrent && scope === "cwd") {
-				const header = readSessionHeader(file, signal);
+				const header = await readSessionHeader(file, signal);
 				if (!header || header.hasHeader && header.cwd !== ctx.cwd) continue;
 			}
-			const parsed = isCurrent ? { cwd: ctx.cwd, entries: currentEntries } : parsedSession(file, signal);
+			const parsed = isCurrent ? { cwd: ctx.cwd, entries: currentEntries } : await parsedSession(file, signal);
 			if (parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd)) scan(parsed.entries, file, isCurrent);
 		}
 		// One without a time sorts as the oldest.
@@ -353,7 +354,7 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 			return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 		});
 		if (!allowed || path.extname(file) !== ".jsonl") throw new Error("`sessionFile` must be within the configured session directories.");
-		entries = parsedSession(file, signal)?.entries ?? [];
+		entries = (await parsedSession(file, signal))?.entries ?? [];
 		leafId = entries.at(-1)?.id;
 	}
 	const entryId = params.entryId;
