@@ -1,3 +1,4 @@
+import "./isolated.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createJiti } from "jiti";
