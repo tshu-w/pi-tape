@@ -46,7 +46,7 @@ The summarize task is a system message followed by the user message `Write the s
 
 The conversation above is about to be replaced by a summary you write now. The system prompt will remain. If the conversation starts with an earlier summary, it will be replaced too, so carry over what still matters from it.
 
-Write it so you can keep working as if you remembered everything. Keep the user's requests, constraints, decisions, and corrections, in their words where it matters. Copy names, paths, ids, and numbers exactly. Say what is done and what is still open, and mark what the user has not confirmed as tentative.
+Write it so you can keep working without what it replaces. Keep the user's requests, constraints, decisions, and corrections, in their words where it matters. Copy names, paths, ids, and numbers exactly. Say what is done and what is still open, including what is still running or awaited, and mark what the user has not confirmed as tentative.
 
 Output only the summary. Do not continue the work or call tools.
 ```
