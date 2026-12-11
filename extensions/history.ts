@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { buildSessionProjection, getAgentDir, truncateHead, formatSize, type ExtensionContext, type SessionProjection, type TruncationResult } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
@@ -50,6 +51,8 @@ export type TapeToolDetails =
 function aborted(signal?: AbortSignal) {
 	if (signal?.aborted) throw new Error("Operation cancelled.");
 }
+// Bound synchronous batches; a single large entry is still atomic.
+const HISTORY_BATCH = 256;
 function resolved(file: string): string {
 	try { return fs.realpathSync.native(file); } catch { return path.resolve(file); }
 }
@@ -127,6 +130,7 @@ async function readSessionHeader(file: string, signal?: AbortSignal): Promise<{ 
 		while (total < 65536) {
 			aborted(signal);
 			const { bytesRead: bytes } = await handle.read(chunk, 0, chunk.length, null);
+			aborted(signal);
 			if (bytes === 0) {
 				line = parts.length ? Buffer.concat(parts, total).toString("utf8") : "";
 				break;
@@ -153,15 +157,23 @@ async function readSessionHeader(file: string, signal?: AbortSignal): Promise<{ 
 }
 async function parsedSession(file: string, signal?: AbortSignal): Promise<{ cwd?: string; entries: any[] } | undefined> {
 	let raw: string;
-	try { raw = await fs.promises.readFile(file, "utf8"); } catch (error: any) {
+	try { raw = await fs.promises.readFile(file, { encoding: "utf8", signal }); } catch (error: any) {
+		aborted(signal);
 		if (error.code === "ENOENT") return undefined;
 		throw error;
 	}
 	aborted(signal);
 	const entries: any[] = [];
 	let cwd: string | undefined;
-	for (const line of raw.split("\n")) {
+	let start = 0;
+	let lines = 0;
+	while (start <= raw.length) {
+		if (++lines % HISTORY_BATCH === 0) await yieldToLoop();
 		aborted(signal);
+		const newline = raw.indexOf("\n", start);
+		const end = newline === -1 ? raw.length : newline;
+		const line = raw.slice(start, end);
+		start = end + 1;
 		if (!line.trim()) continue;
 		let entry: any;
 		try { entry = JSON.parse(line); } catch { continue; }
@@ -294,8 +306,10 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 			excludedRecords.set(sourceEntry.id, keys);
 		}
 		const matches: { item: Item; term?: string }[] = [];
-		const scan = (entries: any[], file?: string, isCurrent = sameFile(file)) => {
+		const scan = async (entries: any[], file?: string, isCurrent = sameFile(file)) => {
+			let scanned = 0;
 			for (const entry of entries) {
+				if (++scanned % HISTORY_BATCH === 0) await yieldToLoop();
 				aborted(signal);
 				for (const item of items(entry, file)) {
 					if (isCurrent && item.kind !== "compaction" && excludedRecords.get(entry.id)?.has(recordKey(item))) continue;
@@ -309,7 +323,7 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 				}
 			}
 		};
-		if (scope === "tree" || scope === "branch") scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
+		if (scope === "tree" || scope === "branch") await scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
 		else for (const file of sessionFiles(sessionDirs(), resolvedCurrentFile, signal)) {
 			aborted(signal);
 			const isCurrent = !!resolvedCurrentFile && file === resolvedCurrentFile;
@@ -318,8 +332,9 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 				if (!header || header.hasHeader && header.cwd !== ctx.cwd) continue;
 			}
 			const parsed = isCurrent ? { cwd: ctx.cwd, entries: currentEntries } : await parsedSession(file, signal);
-			if (parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd)) scan(parsed.entries, file, isCurrent);
+			if (parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd)) await scan(parsed.entries, file, isCurrent);
 		}
+		aborted(signal);
 		// One without a time sorts as the oldest.
 		matches.sort((a, b) => (b.item.timestamp ?? "").localeCompare(a.item.timestamp ?? ""));
 		const seen = new Set<string>();
