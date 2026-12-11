@@ -38,10 +38,13 @@ export function keptEntryId(projected: SessionProjection["entries"], visible: Se
 	const compacted = projected[0]?.sourceEntry.type === "compaction" ? Date.parse(projected[0].sourceEntry.timestamp) : -Infinity;
 	const factor = billedFactor(messages, estimateTokens, compacted);
 	let budget = factor === undefined ? 0 : keepRecentTokens / factor;
-	for (let index = messages.length - 1, taken = 0; factor === undefined && index >= 0 && taken < keepRecentTokens; index--) {
+	let taken = 0;
+	for (let index = messages.length - 1; factor === undefined && index >= 0 && taken < keepRecentTokens; index--) {
 		budget += estimateTokens(messages[index]);
 		taken += estimateTokens(messages[index]) + cjkSurcharge(messages[index]);
 	}
+	// All of it fits.
+	if (factor === undefined && taken < keepRecentTokens) return undefined;
 	const cut = findCutPoint(entries, 0, entries.length, Math.round(budget));
 	if (cut.firstKeptEntryIndex === 0) return undefined;
 	return entries[cut.firstKeptEntryIndex]?.id;
