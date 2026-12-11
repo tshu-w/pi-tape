@@ -260,3 +260,19 @@ test("turn-end compaction uses a native draft without aborting or continuing the
  const manual=await disabled.handlers.turn_end({outcome:"completed",entries:[],context:{contextEntries:projection.entries,contextMessages:projection.messages}},ctx);
  assert.equal(manual.entries[0].type,"compaction","model-requested compaction works without compactAt even when automatic compaction is disabled");
 });
+
+test("the cut point keeps as many times fewer estimated tokens as the conversation was billed for, or CJK text counts", async () => {
+	const { keptEntryId } = await import("jiti").then(({ createJiti }) => createJiti(import.meta.url).import("../extensions/compaction.ts"));
+	const projected = (messages) => messages.map((message, index) => ({ sourceEntry: messageEntry(`m${index}`, message), messages: [message] }));
+	const keep = (messages, keepRecentTokens) => keptEntryId(projected(messages), new Set(messages.map((_, index) => `m${index}`)), keepRecentTokens);
+	const users = (text) => Array.from({ length: 8 }, () => textMessage("user", text));
+	// Unbilled, 400 characters are 100 tokens to Pi: 250 keep the last three, or, in CJK, 4 times as many, the last one.
+	assert.equal(keep(users("a".repeat(400)), 250), "m5");
+	assert.equal(keep(users("中".repeat(400)), 250), "m7");
+	// Billed 3 times Pi's estimate of what came between its requests: 2500 keep what Pi takes for 833.
+	const answer = (input) => ({ role: "assistant", content: [{ type: "text", text: "ok" }], provider: "p", model: "m", stopReason: "stop", timestamp: 0,
+		usage: { input, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: input + 1, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+	const billed = [0, 1, 2, 3].flatMap((index) => [textMessage("user", "a".repeat(4000)), answer(1000 + 3000 * index)]);
+	assert.equal(keep(billed, 2500), "m6");
+	assert.equal(keep(billed.map((message) => message.role === "assistant" ? { ...message, usage: undefined } : message), 2500), "m2");
+});

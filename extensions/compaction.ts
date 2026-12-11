@@ -1,9 +1,10 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
-	convertToLlm, findCutPoint, SettingsManager,
+	convertToLlm, estimateTokens, findCutPoint, SettingsManager,
 	type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext, type SessionEntry, type SessionProjection,
 } from "@earendil-works/pi-coding-agent";
 import { retryDelayMs } from "@earendil-works/pi-ai";
+import { billed, tailFactor } from "./token-estimate.js";
 
 /** What a compaction's summary and a branch summary ask for after their opening, word for word the same. */
 export const SUMMARY_RULES = `Write it so you can keep working without what it replaces. Keep the user's requests, constraints, decisions, and corrections, in their words where it matters. Copy names, paths, ids, and numbers exactly. Say what is done and what is still open, including what is still running or awaited, and mark what the user has not confirmed as tentative.
@@ -29,7 +30,11 @@ export function keptEntryId(projected: SessionProjection["entries"], visible: Se
 		return messages.filter(message => message.role !== "system").map(message => ({ ...sourceEntry, type: "message" as const, message }));
 	});
 	if (!entries.length) return undefined;
-	const cut = findCutPoint(entries, 0, entries.length, keepRecentTokens);
+	// Pi estimates what to keep, which it may count several times short of (tailFactor); as many times less of it.
+	const messages = entries.map(entry => (entry as Extract<SessionEntry, { type: "message" }>).message);
+	const last = messages.findLastIndex(billed);
+	const factor = tailFactor(messages, last, estimateTokens, last >= 0 ? last + 1 : 0);
+	const cut = findCutPoint(entries, 0, entries.length, Math.round(keepRecentTokens / factor));
 	if (cut.firstKeptEntryIndex === 0) return undefined;
 	return entries[cut.firstKeptEntryIndex]?.id;
 }
