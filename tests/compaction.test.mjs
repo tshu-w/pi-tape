@@ -323,6 +323,8 @@ test("the keep factor is billed only after the compaction in effect; unbilled, C
 	const retained = (text) => keptEntryId([compaction("c", 3000), ...[at(textMessage("user", "a".repeat(400)), 1000), at(textMessage("user", text), 2000), at(textMessage("user", "a".repeat(400)), 4000)].map((message, index) => ({ sourceEntry: messageEntry(`r${index}`, message), messages: [message] }))], new Set(["c", "r0", "r1", "r2"]), 1000);
 	assert.equal(retained("中".repeat(1000)), "r1");
 	assert.notEqual(retained("a".repeat(1000)), "r1");
+	// What fits exactly is kept whole, past messages that cost nothing.
+	assert.equal(keep([at(textMessage("user", ""), 1), at(textMessage("user", "中".repeat(1000)), 2)], 1000), undefined);
 	const image = { role: "user", content: [{ type: "text", text: "中".repeat(1600) }, { type: "image", data: "", mimeType: "image/png" }], timestamp: 2 };
 	assert.equal(estimateTokens(image), 1600);
 	assert.equal(keep([at(textMessage("user", "a".repeat(4000)), 1), image], 2000), "m1");

@@ -44,7 +44,7 @@ export function keptEntryId(projected: SessionProjection["entries"], visible: Se
 		taken += estimateTokens(messages[index]) + cjkSurcharge(messages[index]);
 	}
 	// All of it fits.
-	if (factor === undefined && taken < keepRecentTokens) return undefined;
+	if (factor === undefined && budget >= messages.reduce((sum, message) => sum + estimateTokens(message), 0)) return undefined;
 	const cut = findCutPoint(entries, 0, entries.length, Math.round(budget));
 	if (cut.firstKeptEntryIndex === 0) return undefined;
 	return entries[cut.firstKeptEntryIndex]?.id;
