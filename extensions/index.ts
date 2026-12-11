@@ -10,6 +10,7 @@ import { renderToolCall } from "./render-call.js";
 import { executeHistory, historyParameterProperties, stringEnum, type TapeToolDetails } from "./history.js";
 import { legacyContext, legacyVisibleEntryIds, prepareProjectedAnchorCompaction } from "./legacy.js";
 import { keptEntryId, nativeSettings, summarize } from "./compaction.js";
+import { branchSummary } from "./branch-summary.js";
 import { createMemory } from "./memory.js";
 import { registerMemoryTool } from "./memory-tool.js";
 import {
@@ -237,6 +238,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("session_compact", () => { requestSnapshot = undefined; clearFallback(); });
 	pi.on("session_compact_failed", () => { clearFallback(); });
+	pi.on("session_before_tree", (event, ctx) => branchSummary(pi, ctx, event, () => projectContext(ctx)));
 	pi.on("session_tree", () => { requestSnapshot = undefined; requested = false; clearFallback(); });
 
 	registerDreamRenderer(pi);

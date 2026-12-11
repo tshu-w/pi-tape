@@ -5,13 +5,19 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { retryDelayMs } from "@earendil-works/pi-ai";
 
-export const SUMMARY_TASK = `# Context compaction
-
-The conversation above is about to be replaced by a summary you write now. The system prompt will remain. If the conversation starts with an earlier summary, it will be replaced too, so carry over what still matters from it.
-
-Write it so you can keep working without what it replaces. Keep the user's requests, constraints, decisions, and corrections, in their words where it matters. Copy names, paths, ids, and numbers exactly. Say what is done and what is still open, including what is still running or awaited, and mark what the user has not confirmed as tentative.
+/** What a compaction's summary and a branch summary ask for after their opening, word for word the same. */
+export const SUMMARY_RULES = `Write it so you can keep working without what it replaces. Keep the user's requests, constraints, decisions, and corrections, in their words where it matters. Copy names, paths, ids, and numbers exactly. Say what is done and what is still open, including what is still running or awaited, and mark what the user has not confirmed as tentative.
 
 Output only the summary. Do not continue the work or call tools.`;
+
+/** The opening of a compaction's summary task. */
+export const COMPACTION_OPENING = `The conversation above is about to be replaced by a summary you write now. The system prompt will remain.`;
+
+export const SUMMARY_TASK = `# Context compaction
+
+${COMPACTION_OPENING} If the conversation starts with an earlier summary, it will be replaced too, so carry over what still matters from it.
+
+${SUMMARY_RULES}`;
 
 export function nativeSettings(pi: ExtensionAPI) {
 	return SettingsManager.inMemory(pi.getSettings());
@@ -28,9 +34,10 @@ export function keptEntryId(projected: SessionProjection["entries"], visible: Se
 	return entries[cut.firstKeptEntryIndex]?.id;
 }
 
-export async function summarize(pi: ExtensionAPI, ctx: ExtensionContext, messages: ContextWithSystemEvent["messages"], signal?: AbortSignal, instructions?: string) {
+/** A summary asked for after the conversation, so that it may reuse its prompt cache; by default a compaction's. */
+export async function summarize(pi: ExtensionAPI, ctx: ExtensionContext, messages: ContextWithSystemEvent["messages"], signal?: AbortSignal, instructions?: string, text = SUMMARY_TASK) {
 	if (!ctx.model) throw new Error("No model selected.");
-	const task = SUMMARY_TASK + (instructions ? `\n\nAdditional focus: ${instructions}` : "");
+	const task = text + (instructions ? `\n\nAdditional focus: ${instructions}` : "");
 	const timestamp = Date.now();
 	const supportsSystem = (ctx.model.compat as { supportsMidConvoSystemMessages?: boolean } | undefined)?.supportsMidConvoSystemMessages === true;
 	const suffix = supportsSystem

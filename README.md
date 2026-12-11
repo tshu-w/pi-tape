@@ -26,6 +26,8 @@ You can set an end-of-turn token threshold in the global `settings.json`:
 
 Pi's compaction and retry settings also apply.
 
+A `/tree` branch summary is asked for the same way, as the next request of the branch it leaves, with Pi's own summary as the fallback.
+
 ## Memory
 
 pi-tape stores memory in `<agent-dir>/tape/memory/`. `MEMORY.md` is the index loaded into every session. Other files contain details that the model reads when needed. The model reads and maintains these files with the `memory` tool, which works on this machine even when [pi-exec](https://github.com/tshu-w/pi-exec) runs other tools elsewhere.

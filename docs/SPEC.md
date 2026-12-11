@@ -53,6 +53,18 @@ Output only the summary. Do not continue the work or call tools.
 
 Instructions given with `/compact`, or by an extension that requests a compaction, follow the task as `Additional focus: <instructions>`, as in Pi's own compaction.
 
+### Branch summary
+
+When `/tree` leaves a branch with a summary, pi-tape asks for the summary the same way, as the next request of the branch it leaves, with this task; its last two paragraphs are the compaction task's:
+
+```text
+# Branch summary
+
+The conversation above, from the user's message that begins "<first 200 characters>" to the end, is about to be replaced by a summary you write now. Everything before that message will remain. The conversation will continue from there on another branch, so write it as a record of this one, not as instructions.
+```
+
+It quotes the first message the branch leaves, `your message` for the model's own. When that message has no text, or its start is not one of a kind in what the model sees, it quotes the last message it keeps instead: `from right after your message that begins "…" to the end`, with `That message and everything before it will remain.` A branch left from the conversation's start takes the compaction task's first two sentences and the third above. Instructions follow as `Additional focus: <instructions>`. Pi's preamble and file lists go with the summary, and its usage with Pi's branch summary entry. When the user wants no summary, instructions replace Pi's prompt, the part it leaves has a compaction, it can quote neither message, or the request fails or is cancelled, pi-tape gives no summary and Pi writes its own.
+
 ## 3. Model-facing tool
 
 ### `tape`
