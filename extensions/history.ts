@@ -1,11 +1,14 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { buildSessionProjection, getAgentDir, truncateHead, formatSize, type ExtensionContext, type SessionProjection, type TruncationResult } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { legacyVisibleEntryIds } from "./legacy.js";
 
+// Yield to the event loop between batches so aborts and UI updates stay responsive.
+const HISTORY_BATCH = 256;
 const KINDS = ["message", "tool_result", "tool_call", "compaction", "branch_summary", "custom"] as const;
 const SCOPES = ["branch", "tree", "cwd", "all"] as const;
 export function stringEnum<const T extends readonly string[]>(values: T, options?: { description?: string }) {
@@ -153,15 +156,25 @@ async function readSessionHeader(file: string, signal?: AbortSignal): Promise<{ 
 }
 async function parsedSession(file: string, signal?: AbortSignal): Promise<{ cwd?: string; entries: any[] } | undefined> {
 	let raw: string;
-	try { raw = await fs.promises.readFile(file, "utf8"); } catch (error: any) {
+	try { raw = await fs.promises.readFile(file, { encoding: "utf8", signal }); } catch (error: any) {
+		aborted(signal);
 		if (error.code === "ENOENT") return undefined;
 		throw error;
 	}
 	aborted(signal);
 	const entries: any[] = [];
 	let cwd: string | undefined;
-	for (const line of raw.split("\n")) {
-		aborted(signal);
+	let lines = 0;
+	for (let start = 0; start < raw.length;) {
+		if (lines > 0 && lines % HISTORY_BATCH === 0) {
+			await yieldToLoop();
+			aborted(signal);
+		}
+		lines++;
+		const newline = raw.indexOf("\n", start);
+		const end = newline === -1 ? raw.length : newline;
+		const line = raw.slice(start, end);
+		start = newline === -1 ? raw.length : newline + 1;
 		if (!line.trim()) continue;
 		let entry: any;
 		try { entry = JSON.parse(line); } catch { continue; }
@@ -294,9 +307,11 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 			excludedRecords.set(sourceEntry.id, keys);
 		}
 		const matches: { item: Item; term?: string }[] = [];
-		const scan = (entries: any[], file?: string, isCurrent = sameFile(file)) => {
-			for (const entry of entries) {
+		const scan = async (entries: any[], file?: string, isCurrent = sameFile(file)) => {
+			for (let i = 0; i < entries.length; i++) {
+				if (i > 0 && i % HISTORY_BATCH === 0) await yieldToLoop();
 				aborted(signal);
+				const entry = entries[i];
 				for (const item of items(entry, file)) {
 					if (isCurrent && item.kind !== "compaction" && excludedRecords.get(entry.id)?.has(recordKey(item))) continue;
 					if (!kinds.includes(item.kind)) continue;
@@ -309,7 +324,7 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 				}
 			}
 		};
-		if (scope === "tree" || scope === "branch") scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
+		if (scope === "tree" || scope === "branch") await scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
 		else for (const file of sessionFiles(sessionDirs(), resolvedCurrentFile, signal)) {
 			aborted(signal);
 			const isCurrent = !!resolvedCurrentFile && file === resolvedCurrentFile;
@@ -318,7 +333,7 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 				if (!header || header.hasHeader && header.cwd !== ctx.cwd) continue;
 			}
 			const parsed = isCurrent ? { cwd: ctx.cwd, entries: currentEntries } : await parsedSession(file, signal);
-			if (parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd)) scan(parsed.entries, file, isCurrent);
+			if (parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd)) await scan(parsed.entries, file, isCurrent);
 		}
 		// One without a time sorts as the oldest.
 		matches.sort((a, b) => (b.item.timestamp ?? "").localeCompare(a.item.timestamp ?? ""));
