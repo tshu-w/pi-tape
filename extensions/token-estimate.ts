@@ -16,11 +16,12 @@ const textOf = (message: any) =>
 const bounded = (factor: number) => Math.min(5, Math.max(1, Math.round(factor * 10) / 10));
 
 /**
- * How many times Pi's estimate (`estimate`) `messages`, a conversation's since its latest compaction, take: what the
- * newest model was billed for the messages between two of its billed requests over their estimate, between 1 and 5; or,
- * before it was billed for enough, by the characters of all of them: a token a CJK character, and a quarter of one any other.
+ * How many times Pi's estimate (`estimate`) `all`, a conversation's messages, take: what the newest model was billed
+ * for the messages after `since` between two of its billed requests over their estimate, between 1 and 5; or, before it
+ * was billed for enough, Pi's estimate of all of them with a token for each CJK character, where Pi counts a quarter.
  */
-export function keepFactor(messages: readonly any[], estimate: (message: any) => number) {
+export function keepFactor(all: readonly any[], estimate: (message: any) => number, since = -Infinity) {
+	const messages = all.filter(message => message.timestamp > since);
 	const last = messages.findLastIndex(billed);
 	let [paid, estimated] = [0, 0];
 	for (let next = last; next > 0 && estimated < ENOUGH; ) {
@@ -42,9 +43,8 @@ export function keepFactor(messages: readonly any[], estimate: (message: any) =>
 		next = previous;
 	}
 	if (estimated >= TOO_LITTLE) return bounded(paid / estimated);
-	const total = messages.reduce((sum, message) => sum + estimate(message), 0);
+	const total = all.reduce((sum, message) => sum + estimate(message), 0);
 	if (!total) return 1;
-	const text = messages.map(textOf).join("");
-	const cjk = text.match(CJK)?.length ?? 0;
-	return bounded((cjk + (text.length - cjk) / 4) / total);
+	const cjk = all.map(textOf).join("").match(CJK)?.length ?? 0;
+	return bounded((total + 0.75 * cjk) / total);
 }

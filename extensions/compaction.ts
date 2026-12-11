@@ -31,11 +31,10 @@ export function keptEntryId(projected: SessionProjection["entries"], visible: Se
 	});
 	if (!entries.length) return undefined;
 	// Pi estimates what to keep, which it may count several times short of (keepFactor); as many times less of it,
-	// told by what came after the latest compaction, as the requests before it were billed for a context it cut.
-	const compacted = projected.findLast(({ sourceEntry }) => sourceEntry.type === "compaction")?.sourceEntry.timestamp;
-	const since = compacted ? Date.parse(compacted) : -Infinity;
-	const messages = entries.map(entry => (entry as Extract<SessionEntry, { type: "message" }>).message).filter(message => message.timestamp > since);
-	const factor = keepFactor(messages, estimateTokens);
+	// billed by what came after the compaction in effect, which Pi puts first, as the requests before it were billed for a
+	// context it cut.
+	const compacted = projected[0]?.sourceEntry.type === "compaction" ? Date.parse(projected[0].sourceEntry.timestamp) : -Infinity;
+	const factor = keepFactor(entries.map(entry => (entry as Extract<SessionEntry, { type: "message" }>).message), estimateTokens, compacted);
 	const cut = findCutPoint(entries, 0, entries.length, Math.round(keepRecentTokens / factor));
 	if (cut.firstKeptEntryIndex === 0) return undefined;
 	return entries[cut.firstKeptEntryIndex]?.id;
