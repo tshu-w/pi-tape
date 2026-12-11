@@ -16,11 +16,12 @@ const textOf = (message: any) =>
 const bounded = (factor: number) => Math.min(5, Math.max(1, Math.round(factor * 10) / 10));
 
 /**
- * How many times Pi's estimate (`estimate`) `messages`, a conversation's, take: what it was billed for the messages between
- * two billed requests over their estimate, of the newest of them up to `last`, between 1 and 5; or, before it was billed
- * for enough, by the characters of the messages from `from` on: a token a CJK character, and a quarter of one any other.
+ * How many times Pi's estimate (`estimate`) `messages`, a conversation's since its latest compaction, take: what the
+ * newest model was billed for the messages between two of its billed requests over their estimate, between 1 and 5; or,
+ * before it was billed for enough, by the characters of all of them: a token a CJK character, and a quarter of one any other.
  */
-export function tailFactor(messages: readonly any[], last: number, estimate: (message: any) => number, from = last + 1) {
+export function keepFactor(messages: readonly any[], estimate: (message: any) => number) {
+	const last = messages.findLastIndex(billed);
 	let [paid, estimated] = [0, 0];
 	for (let next = last; next > 0 && estimated < ENOUGH; ) {
 		let previous = next - 1;
@@ -30,19 +31,20 @@ export function tailFactor(messages: readonly any[], last: number, estimate: (me
 			continue;
 		}
 		const [from, to] = [messages[previous], messages[next]];
+		// Another model's requests tell nothing of the newest one's.
+		if ([from, to].some(message => message.provider !== messages[last].provider || message.model !== messages[last].model)) break;
 		const added = contextOf(to.usage) - contextOf(from.usage);
-		// The same model, and a context that grew by what came between, not one a compaction or an edit cut.
-		if (from.provider === to.provider && from.model === to.model && added > 0) {
+		// A context that grew by what came between, not one an edit cut.
+		if (added > 0) {
 			paid += added;
 			estimated += messages.slice(previous, next).reduce((sum, message) => sum + estimate(message), 0);
 		}
 		next = previous;
 	}
 	if (estimated >= TOO_LITTLE) return bounded(paid / estimated);
-	const tail = messages.slice(from);
-	const tailEstimate = tail.reduce((sum, message) => sum + estimate(message), 0);
-	if (!tailEstimate) return 1;
-	const text = tail.map(textOf).join("");
+	const total = messages.reduce((sum, message) => sum + estimate(message), 0);
+	if (!total) return 1;
+	const text = messages.map(textOf).join("");
 	const cjk = text.match(CJK)?.length ?? 0;
-	return bounded((cjk + (text.length - cjk) / 4) / tailEstimate);
+	return bounded((cjk + (text.length - cjk) / 4) / total);
 }

@@ -276,3 +276,28 @@ test("the cut point keeps as many times fewer estimated tokens as the conversati
 	assert.equal(keep(billed, 2500), "m6");
 	assert.equal(keep(billed.map((message) => message.role === "assistant" ? { ...message, usage: undefined } : message), 2500), "m2");
 });
+
+test("the cut point is told only by the newest model since the latest compaction, and by CJK text when that was billed too little", async () => {
+	const { keptEntryId } = await import("jiti").then(({ createJiti }) => createJiti(import.meta.url).import("../extensions/compaction.ts"));
+	const at = (message, timestamp) => ({ ...message, timestamp });
+	const keep = (messages, keepRecentTokens, compactedAt) => {
+		const projected = messages.map((message, index) => ({ sourceEntry: messageEntry(`m${index}`, message), messages: [message] }));
+		if (compactedAt !== undefined) projected.unshift({ sourceEntry: { type: "compaction", id: "c", parentId: null, timestamp: new Date(compactedAt).toISOString() }, messages: [] });
+		return keptEntryId(projected, new Set(["c", ...messages.map((_, index) => `m${index}`)]), keepRecentTokens);
+	};
+	const answer = (input, model = "m") => ({ role: "assistant", content: [{ type: "text", text: "ok" }], provider: "p", model, stopReason: "stop", timestamp: 0,
+		usage: { input, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: input + 1, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+	const unbilled = (messages) => messages.map((message) => message.role === "assistant" ? { ...message, usage: undefined } : message);
+	// Billed 3 times Pi's estimate by model m.
+	const old = [0, 1, 2, 3].flatMap((index) => [textMessage("user", "a".repeat(4000)), answer(1000 + 3000 * index)]);
+	// After a switch to model n, m's factor is not n's.
+	const switched = [...old, textMessage("user", "a".repeat(4000)), answer(20000, "n")];
+	assert.equal(keep(switched, 2500), keep(unbilled(switched), 2500));
+	// Before a compaction, the requests were billed for a context it cut.
+	const compacted = [...old.map((message) => at(message, 1000)), ...[0, 1, 2].map((index) => at(textMessage("user", "a".repeat(4000)), 3000 + index))];
+	assert.equal(keep(compacted, 2500, 2000), keep(unbilled(compacted), 2500, 2000));
+	// Billed once at the end of a turn, CJK text still counts a token a character.
+	const cjk = [...Array.from({ length: 8 }, () => textMessage("user", "中".repeat(400))), answer(5000)];
+	assert.equal(keep(cjk, 250), keep(unbilled(cjk), 250));
+	assert.notEqual(keep(cjk, 250), keep(cjk.map((message) => message.role === "user" ? textMessage("user", "a".repeat(400)) : message), 250));
+});
