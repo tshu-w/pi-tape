@@ -1,19 +1,20 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { buildSessionProjection, getAgentDir, truncateHead, formatSize, type ExtensionContext, type SessionProjection, type TruncationResult } from "@earendil-works/pi-coding-agent";
+import {
+	buildSessionProjection, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, getAgentDir, truncateHead,
+	type ExtensionContext, type SessionProjection, type TruncationResult,
+} from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { legacyVisibleEntryIds } from "./legacy.js";
 
-// Yield to the event loop between batches so aborts and UI updates stay responsive.
-const HISTORY_BATCH = 256;
+const HISTORY_BATCH = 512;
 const KINDS = ["message", "tool_result", "tool_call", "compaction", "branch_summary", "custom"] as const;
 const SCOPES = ["branch", "tree", "cwd", "all"] as const;
-export function stringEnum<const T extends readonly string[]>(values: T, options?: { description?: string }) {
-	return Type.Unsafe<T[number]>(StringEnum(values, options));
-}
+export const stringEnum = <const T extends readonly string[]>(values: T, options?: { description?: string }) => Type.Unsafe<T[number]>(StringEnum(values, options));
+export const isSubpath = (root: string, target: string) => { const r = path.relative(root, target); return !!r && r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r); };
+
 export const historyParameterProperties = {
 	query: Type.Optional(Type.String({ description: "Case-insensitive substring query for search; spaces mean AND, | means OR. Optional when kinds, start, or end is set." })),
 	kinds: Type.Optional(Type.Array(stringEnum(KINDS), { description: "Entry kinds for search: message, tool_result, tool_call, compaction, branch_summary, or custom (default: message, tool_call, and tool_result)." })),
@@ -26,238 +27,188 @@ export const historyParameterProperties = {
 	limit: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum results for search, or lines to read for view (default: 10 results, all lines)." })),
 	offset: Type.Optional(Type.Integer({ minimum: 0, description: "Number of search results to skip (default: 0), or the line to start from for view (1-indexed, default: 1)." })),
 };
-
-const historySchema = Type.Object({
-	action: stringEnum(["search", "view"] as const),
-	...historyParameterProperties,
-});
-
+const historySchema = Type.Object({ action: stringEnum(["search", "view"] as const), ...historyParameterProperties });
 type Kind = typeof KINDS[number];
 export type HistoryParams = Static<typeof historySchema>;
 export interface HistoryExclusions { entryIds: Set<string>; entries: SessionProjection["entries"] }
-interface Item {
-	entryId: string;
-	timestamp?: string;
-	kind: Kind;
-	role: string;
-	toolName?: string;
-	text: string;
-	sessionFile?: string;
-}
+interface Item { entryId: string; timestamp?: string; kind: Kind; role: string; toolName?: string; text: string; sessionFile?: string }
 export type ItemMetadata = Omit<Item, "text">;
 export type TapeToolDetails =
 	| { results: ItemMetadata[]; total: number; offset: number; limit: number }
 	| { entryId: string; sessionFile?: string; around: number; results: ItemMetadata[]; total: number; shown: number }
 	| { entryId: string; sessionFile?: string; offset: number; limit: number | null; totalLines: number; shownLines: number; truncation?: TruncationResult; fullOutputPath?: string }
 	| Record<string, never>;
-function aborted(signal?: AbortSignal) {
-	if (signal?.aborted) throw new Error("Operation cancelled.");
-}
-function resolved(file: string): string {
-	try { return fs.realpathSync.native(file); } catch { return path.resolve(file); }
-}
-function displayPath(file: string): string {
-	const home = os.homedir();
-	return file.startsWith(home + path.sep) ? "~" + file.slice(home.length) : file;
-}
+
+const yieldTick = () => new Promise<void>(r => setImmediate(r));
+const aborted = (s?: AbortSignal) => { if (s?.aborted) throw new Error("Operation cancelled."); };
+const resolved = (f: string) => { try { return fs.realpathSync.native(f); } catch { return path.resolve(f); } };
+const displayPath = (f: string) => { const h = os.homedir(); return f.startsWith(h + path.sep) ? "~" + f.slice(h.length) : f; };
+const escapeRx = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const parseTs = (v: unknown) => { if (typeof v !== "string" && typeof v !== "number") return undefined; const ms = typeof v === "number" ? Math.trunc(v) + 0 : Date.parse(v); return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? ms : undefined; };
+const makeResult = (text: string, details: TapeToolDetails) => ({ content: [{ type: "text" as const, text }], details });
+const integer = (v: number | undefined, name: string, min: number, fallback: number) => {
+	if (v === undefined) return fallback;
+	if (!Number.isInteger(v) || v < min) throw new Error(`\`${name}\` must be an integer of at least ${min}.`);
+	return v;
+};
+const countLines = (s: string) => { let n = 1; for (let i = s.indexOf("\n"); i !== -1; i = s.indexOf("\n", i + 1)) n++; return n; };
+
 function textContent(content: any, calls = false): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
-	return content.map((block: any) => {
-		if (typeof block === "string") return block;
-		if (block?.type === "text") return block.text ?? "";
-		if (calls && block?.type === "toolCall" && block.name !== "tape") return `${block.name}(${JSON.stringify(block.arguments ?? {})})`;
-		return "";
-	}).filter(Boolean).join("\n\n");
+	let out = "";
+	for (const b of content) {
+		const p = typeof b === "string" ? b : b?.type === "text" ? b.text : calls && b?.type === "toolCall" && b.name !== "tape" ? `${b.name}(${JSON.stringify(b.arguments ?? {})})` : "";
+		if (p) out = out ? `${out}\n\n${p}` : String(p);
+	}
+	return out;
 }
-/** An entry's time as an ISO string; none when missing or invalid, as pi-domo's. */
-function isoTimestamp(value: unknown): string | undefined {
-	if (typeof value !== "string" && typeof value !== "number") return undefined;
-	const date = new Date(value);
-	return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
-}
-function items(entry: any, sessionFile?: string): Item[] {
-	const timestamp = isoTimestamp(entry.timestamp);
+
+function items(entry: any, sessionFile?: string, timestamp?: string, kindSet?: Set<Kind>): Item[] {
 	const base = { entryId: entry.id, ...(timestamp !== undefined && { timestamp }), sessionFile };
 	const anchor = entry.message?.details?.tapeAnchor;
-	if (anchor?.version === 1 && typeof anchor.summary === "string") return [{ ...base, kind: "compaction", role: "compaction", text: anchor.summary }];
-	if (entry.type === "compaction" || entry.type === "branch_summary") return [{ ...base, kind: entry.type, role: entry.type, text: entry.summary ?? "" }];
-	if (entry.type === "custom_message") return [{ ...base, kind: "custom", role: "custom", text: textContent(entry.content) }];
-	if (entry.type === "custom") return [{ ...base, kind: "custom", role: "custom", text: JSON.stringify(entry.data ?? {}) }];
+	if (anchor?.version === 1 && typeof anchor.summary === "string") return !kindSet || kindSet.has("compaction") ? [{ ...base, kind: "compaction", role: "compaction", text: anchor.summary }] : [];
+	if (entry.type === "compaction" || entry.type === "branch_summary") return !kindSet || kindSet.has(entry.type) ? [{ ...base, kind: entry.type, role: entry.type, text: entry.summary ?? "" }] : [];
+	if (entry.type === "custom_message") return !kindSet || kindSet.has("custom") ? [{ ...base, kind: "custom", role: "custom", text: textContent(entry.content) }] : [];
+	if (entry.type === "custom") return !kindSet || kindSet.has("custom") ? [{ ...base, kind: "custom", role: "custom", text: JSON.stringify(entry.data ?? {}) }] : [];
 	if (entry.type !== "message" || !entry.message) return [];
-	const message = entry.message;
-	if (message.role === "toolResult") return message.toolName === "tape" ? [] : [{ ...base, kind: "tool_result", role: message.role, toolName: message.toolName, text: textContent(message.content) }];
+	const m = entry.message;
+	if (m.role === "toolResult") return m.toolName === "tape" || (kindSet && !kindSet.has("tool_result")) ? [] : [{ ...base, kind: "tool_result", role: m.role, toolName: m.toolName, text: textContent(m.content) }];
 	const found: Item[] = [];
-	const text = textContent(message.content);
-	if (text || message.role === "user" || message.role === "assistant" && !message.content?.some?.((block: any) => block.type === "toolCall")) found.push({ ...base, kind: "message", role: message.role, text });
-	if (message.role === "assistant" && Array.isArray(message.content)) {
-		for (const call of message.content) {
-			if (call?.type === "toolCall" && call.name !== "tape") found.push({ ...base, kind: "tool_call", role: "assistant", toolName: call.name, text: `${call.name}(${JSON.stringify(call.arguments ?? {})})` });
-		}
+	if (!kindSet || kindSet.has("message")) {
+		const text = textContent(m.content);
+		if (text || m.role === "user" || (m.role === "assistant" && !m.content?.some?.((b: any) => b.type === "toolCall"))) found.push({ ...base, kind: "message", role: m.role, text });
+	}
+	if ((!kindSet || kindSet.has("tool_call")) && m.role === "assistant" && Array.isArray(m.content)) {
+		for (const c of m.content) if (c?.type === "toolCall" && c.name !== "tape") found.push({ ...base, kind: "tool_call", role: "assistant", toolName: c.name, text: `${c.name}(${JSON.stringify(c.arguments ?? {})})` });
 	}
 	return found;
 }
-function header(item: Item): string {
-	const label = item.kind === "message" ? item.role : item.kind === "tool_call" || item.kind === "tool_result" ? `${item.kind} ${item.toolName}` : item.kind;
-	// Without a recorded time, none shown.
-	return `${item.entryId}  ${label}${item.timestamp ? `  ${item.timestamp.slice(0, 16).replace("T", " ")}` : ""}`;
-}
+
+const header = (item: Item) => `${item.entryId}  ${item.kind === "message" ? item.role : item.kind === "tool_call" || item.kind === "tool_result" ? `${item.kind} ${item.toolName}` : item.kind}${item.timestamp ? `  ${item.timestamp.slice(0, 16).replace("T", " ")}` : ""}`;
+
 function preview(text: string, term?: string): string {
 	const collapsed = text.replace(/\s+/gu, " ").trim();
-	const chars = Array.from(collapsed);
-	const match = term ? collapsed.toLowerCase().indexOf(term) : 0;
-	const position = match < 0 ? 0 : Array.from(collapsed.slice(0, match)).length;
-	const start = Math.max(0, position - 50);
-	const leading = start > 0 ? "…" : "";
-	const available = 200 - leading.length;
-	const cut = chars.length - start > available;
-	return leading + chars.slice(start, start + available - (cut ? 1 : 0)).join("") + (cut ? "…" : "");
+	let match = term ? Math.max(0, collapsed.toLowerCase().indexOf(term)) : 0;
+	if (match > 0 && collapsed.includes("\u0130")) {
+		let orig = 0;
+		for (let low = 0; orig < collapsed.length && low < match; orig++) low += collapsed.charCodeAt(orig) === 0x0130 ? 2 : 1;
+		match = orig;
+	}
+	let start = match, back = 50;
+	while (start > 0 && back-- > 0) {
+		const lo = collapsed.charCodeAt(start - 1), hi = start >= 2 ? collapsed.charCodeAt(start - 2) : 0;
+		start -= lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff ? 2 : 1;
+	}
+	const leading = start > 0 ? "…" : "", max = 200 - leading.length;
+	let end = start, prev = start;
+	for (let c = 0; end < collapsed.length && c < max; c++) { prev = end; end += collapsed.codePointAt(end)! > 0xffff ? 2 : 1; }
+	return leading + collapsed.slice(start, end < collapsed.length ? prev : end) + (end < collapsed.length ? "…" : "");
 }
-function row(item: Item, term?: string, showFile = false): string {
-	return `${header(item)}\n  ${preview(item.text, term)}${showFile && item.sessionFile ? `\n  sessionFile: ${displayPath(item.sessionFile)}` : ""}`;
-}
+
+const row = (item: Item, term?: string, showFile = false) => `${header(item)}\n  ${preview(item.text, term)}${showFile && item.sessionFile ? `\n  sessionFile: ${displayPath(item.sessionFile)}` : ""}`;
+
 async function readSessionHeader(file: string, signal?: AbortSignal): Promise<{ hasHeader: boolean; cwd?: string } | undefined> {
 	let handle: fs.promises.FileHandle;
-	try { handle = await fs.promises.open(file, "r"); } catch (error: any) {
-		if (error.code === "ENOENT") return undefined;
-		throw error;
-	}
+	try { handle = await fs.promises.open(file, "r"); } catch (e: any) { if (e.code === "ENOENT") return undefined; throw e; }
 	try {
-		const chunk = Buffer.allocUnsafe(4096);
-		const parts: Buffer[] = [];
-		let total = 0;
-		let line: string | undefined;
+		const buf = Buffer.allocUnsafe(4096), parts: Buffer[] = [];
+		let total = 0, line = "";
 		while (total < 65536) {
 			aborted(signal);
-			const { bytesRead: bytes } = await handle.read(chunk, 0, chunk.length, null);
-			if (bytes === 0) {
-				line = parts.length ? Buffer.concat(parts, total).toString("utf8") : "";
-				break;
-			}
-			const slice = chunk.subarray(0, bytes);
-			const newline = slice.indexOf(0x0a);
-			if (newline !== -1) {
-				line = parts.length
-					? Buffer.concat([...parts, slice.subarray(0, newline)], total + newline).toString("utf8")
-					: slice.subarray(0, newline).toString("utf8");
-				break;
-			}
-			parts.push(Buffer.from(slice));
-			total += bytes;
+			const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+			if (!bytesRead) { line = parts.length ? Buffer.concat(parts, total).toString("utf8") : ""; break; }
+			const slice = buf.subarray(0, bytesRead), nl = slice.indexOf(0x0a);
+			if (nl !== -1) { line = (parts.length ? Buffer.concat([...parts, slice.subarray(0, nl)], total + nl) : slice.subarray(0, nl)).toString("utf8"); break; }
+			parts.push(Buffer.from(slice)); total += bytesRead;
 		}
-		if (!line?.trim()) return { hasHeader: false };
-		let entry: any;
-		try { entry = JSON.parse(line); } catch { return { hasHeader: false }; }
-		if (entry?.type === "session") return { hasHeader: true, cwd: entry.cwd };
-		return { hasHeader: false };
-	} finally {
-		await handle.close();
-	}
+		try { const e = line.trim() ? JSON.parse(line) : null; return e?.type === "session" ? { hasHeader: true, cwd: e.cwd } : { hasHeader: false }; } catch { return { hasHeader: false }; }
+	} finally { await handle.close(); }
 }
-async function parsedSession(file: string, signal?: AbortSignal): Promise<{ cwd?: string; entries: any[] } | undefined> {
-	let raw: string;
-	try { raw = await fs.promises.readFile(file, { encoding: "utf8", signal }); } catch (error: any) {
-		aborted(signal);
-		if (error.code === "ENOENT") return undefined;
-		throw error;
-	}
-	aborted(signal);
-	const entries: any[] = [];
-	let cwd: string | undefined;
-	let lines = 0;
-	for (let start = 0; start < raw.length;) {
-		if (lines > 0 && lines % HISTORY_BATCH === 0) {
-			await yieldToLoop();
-			aborted(signal);
+
+function buildPrefilter(query: string[][], kindSet: Set<Kind>) {
+	const safeTerm = (t: string) => t.length <= 2000 && !"null".includes(t) && !/[\x00-\x20"\\\/():,{}\[\]]/.test(t) && !/^[0-9e.+-]+$/i.test(t) && [...t].every(c => c.toLowerCase() === c.toUpperCase() || /^[a-z]$/i.test(c));
+	if (query.length) {
+		const groups: RegExp[][] = [], coarse: string[] = [];
+		let totalLen = 0;
+		for (const g of query) {
+			const safe = g.filter(safeTerm);
+			if (!safe.length) return undefined;
+			const best = escapeRx(safe.reduce((a, b) => (b.length > a.length ? b : a)));
+			if ((totalLen += best.length) > 4000) return undefined;
+			groups.push(safe.map(t => new RegExp(escapeRx(t), "i")));
+			coarse.push(best);
 		}
+		const rx = new RegExp(`\\\\u|\u0130|\u212a|${coarse.join("|")}`, "i");
+		return { file: (s: string) => rx.test(s), line: (s: string) => rx.test(s) && (s.includes("\\u") || s.includes("\u0130") || s.includes("\u212a") || groups.some(rxs => rxs.every(r => r.test(s)))) };
+	}
+	const fn = kindSet.size === 1 ? (kindSet.has("branch_summary") ? (s: string) => s.includes("\\u") || s.includes("branch_summary") : kindSet.has("compaction") ? (s: string) => s.includes("\\u") || s.includes("compaction") || s.includes("tapeAnchor") : kindSet.has("custom") ? (s: string) => s.includes("\\u") || s.includes("custom") : undefined) : undefined;
+	return fn && { file: fn, line: fn };
+}
+
+async function parsedSession(file: string, signal?: AbortSignal, prefilter?: { file: (s: string) => boolean; line: (s: string) => boolean }, needCwd = false) {
+	let raw: string;
+	try { raw = await fs.promises.readFile(file, { encoding: "utf8", signal }); } catch (e: any) { aborted(signal); if (e.code === "ENOENT") return undefined; throw e; }
+	aborted(signal);
+	if (prefilter && !prefilter.file(raw)) return { cwd: undefined, entries: [] };
+	const entries: any[] = [];
+	let cwd: string | undefined, lines = 0;
+	for (let s = 0; s < raw.length; ) {
+		if (lines > 0 && lines % HISTORY_BATCH === 0) { await yieldTick(); aborted(signal); }
 		lines++;
-		const newline = raw.indexOf("\n", start);
-		const end = newline === -1 ? raw.length : newline;
-		const line = raw.slice(start, end);
-		start = newline === -1 ? raw.length : newline + 1;
-		if (!line.trim()) continue;
-		let entry: any;
-		try { entry = JSON.parse(line); } catch { continue; }
-		if (entry.type === "session") cwd = entry.cwd;
-		else entries.push(entry);
+		const nl = raw.indexOf("\n", s), line = raw.slice(s, nl === -1 ? raw.length : nl);
+		s = nl === -1 ? raw.length : nl + 1;
+		if (!line.length || (line.charCodeAt(0) <= 32 && !line.trim())) continue;
+		if (prefilter && !prefilter.line(line) && !(needCwd && line.includes('"session"'))) continue;
+		try { const e = JSON.parse(line); if (e.type === "session") cwd = e.cwd; else entries.push(e); } catch {}
 	}
 	return { cwd, entries };
 }
-function sessionFiles(sessionDirs: string[], resolvedSessionFile?: string, signal?: AbortSignal): string[] {
-	const root = path.join(getAgentDir(), "sessions");
-	const dirs: string[] = [];
-	if (fs.existsSync(root)) for (const dir of fs.readdirSync(root, { withFileTypes: true })) {
-		aborted(signal);
-		if (dir.isDirectory()) dirs.push(path.join(root, dir.name));
-	}
-	dirs.push(...sessionDirs);
-	const files = new Set<string>();
-	if (resolvedSessionFile) files.add(resolvedSessionFile);
-	for (const dir of dirs) {
-		aborted(signal);
-		if (!fs.existsSync(dir)) continue;
-		for (const name of fs.readdirSync(dir)) if (name.endsWith(".jsonl")) files.add(resolved(path.join(dir, name)));
-	}
-	return [...files];
-}
-function time(value: string | undefined, name: string): number | undefined {
+
+function parseBound(value: string | undefined, name: string): number | undefined {
 	if (value === undefined) return undefined;
-	const parsed = Date.parse(value);
-	const date = Date.parse(value.slice(0, 10));
-	if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value) || !Number.isFinite(parsed) || !Number.isFinite(date) || new Date(date).toISOString().slice(0, 10) !== value.slice(0, 10)) throw new Error(`\`${name}\` is not a valid timestamp. Use an ISO timestamp or YYYY-MM-DD.`);
+	const parsed = Date.parse(value), date = Date.parse(value.slice(0, 10));
+	if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value) || !Number.isFinite(parsed) || !Number.isFinite(date) || new Date(date).toISOString().slice(0, 10) !== value.slice(0, 10)) {
+		throw new Error(`\`${name}\` is not a valid timestamp. Use an ISO timestamp or YYYY-MM-DD.`);
+	}
 	return name === "end" && value.length === 10 ? parsed + 86400000 - 1 : parsed;
 }
-function result(text: string, details: TapeToolDetails) { return { content: [{ type: "text" as const, text }], details }; }
-function integer(value: number | undefined, name: string, minimum: number, fallback: number): number {
-	if (value === undefined) return fallback;
-	if (!Number.isInteger(value) || value < minimum) throw new Error(`\`${name}\` must be an integer of at least ${minimum}.`);
-	return value;
-}
-function boundedRows(rows: string[], requiredIndex?: number): { text: string; start: number; shown: number } {
-	let start = 0;
-	let end = rows.length;
+
+function boundedRows(count: number, format: (i: number) => string, requiredIndex?: number) {
 	if (requiredIndex === undefined) {
-		end = 0;
-		let text = "";
-		for (const row of rows) {
-			const next = text ? `${text}\n\n${row}` : row;
-			if (truncateHead(next).truncated) break;
-			text = next;
-			end++;
+		const out: string[] = [];
+		for (let i = 0, l = 0, b = 0; i < count; i++) {
+			const r = format(i), nl = l + countLines(r) + (out.length ? 1 : 0), nb = b + Buffer.byteLength(r, "utf8") + (out.length ? 2 : 0);
+			if (nl > DEFAULT_MAX_LINES || nb > DEFAULT_MAX_BYTES) break;
+			l = nl; b = nb; out.push(r);
 		}
+		if (!out.length && count) throw new Error("Entry metadata exceeds the output limit.");
+		return { text: out.join("\n\n"), start: 0, shown: out.length };
 	}
-	while (end > start && truncateHead(rows.slice(start, end).join("\n\n")).truncated) {
-		if (requiredIndex !== undefined && end - 1 <= requiredIndex) start++;
-		else end--;
+	const rows = Array.from({ length: count }, (_, i) => format(i)), rL = rows.map(countLines), rB = rows.map(r => Buffer.byteLength(r, "utf8"));
+	let start = 0, end = rows.length, l = Math.max(0, end - 1), b = 2 * Math.max(0, end - 1);
+	for (let i = 0; i < end; i++) { l += rL[i]!; b += rB[i]!; }
+	while (end > start && (l > DEFAULT_MAX_LINES || b > DEFAULT_MAX_BYTES)) {
+		if (end - 1 <= requiredIndex) { l -= rL[start]! + (end - start > 1 ? 1 : 0); b -= rB[start]! + (end - start > 1 ? 2 : 0); start++; }
+		else { end--; l -= rL[end]! + (end - start > 0 ? 1 : 0); b -= rB[end]! + (end - start > 0 ? 2 : 0); }
 	}
-	if (end === start && rows.length) throw new Error("Entry metadata exceeds the output limit.");
+	if (end === start && count) throw new Error("Entry metadata exceeds the output limit.");
 	return { text: rows.slice(start, end).join("\n\n"), start, shown: end - start };
 }
+
 function neighbors(entries: any[], target: any, leafId: string | undefined, around: number, signal?: AbortSignal): any[] {
-	const byId = new Map(entries.map(entry => [entry.id, entry]));
-	const children = new Map<string, any[]>();
-	for (const entry of entries) {
-		aborted(signal);
-		if (entry.parentId) children.set(entry.parentId, [...(children.get(entry.parentId) ?? []), entry]);
-	}
+	const byId = new Map<string, any>(), children = new Map<string, any[]>();
+	for (const e of entries) { aborted(signal); byId.set(e.id, e); if (e.parentId) { const c = children.get(e.parentId); if (c) c.push(e); else children.set(e.parentId, [e]); } }
 	const leafPath = new Set<string>();
-	for (let cur = byId.get(leafId); cur && !leafPath.has(cur.id); cur = byId.get(cur.parentId)) leafPath.add(cur.id);
-	const eligible = (entry: any) => entry.type === "message" && (entry.message?.role === "user" || entry.message?.role === "assistant" && entry.message.stopReason === "stop" && !entry.message.content?.some?.((block: any) => block.type === "toolCall") && !!textContent(entry.message.content));
-	const before: any[] = [];
-	const after: any[] = [];
-	const seen = new Set([target.id]);
-	for (let cur = byId.get(target.parentId); cur && before.length < around && !seen.has(cur.id); cur = byId.get(cur.parentId)) {
-		aborted(signal); seen.add(cur.id);
-		if (eligible(cur)) before.unshift(cur);
-	}
-	let cur = target;
-	while (after.length < around) {
+	for (let cur = byId.get(leafId!); cur && !leafPath.has(cur.id); cur = byId.get(cur.parentId)) leafPath.add(cur.id);
+	const eligible = (e: any) => e.type === "message" && (e.message?.role === "user" || (e.message?.role === "assistant" && e.message.stopReason === "stop" && !e.message.content?.some?.((b: any) => b.type === "toolCall") && !!textContent(e.message.content)));
+	const before: any[] = [], after: any[] = [], seen = new Set([target.id]);
+	for (let cur = byId.get(target.parentId); cur && before.length < around && !seen.has(cur.id); cur = byId.get(cur.parentId)) { aborted(signal); seen.add(cur.id); if (eligible(cur)) before.unshift(cur); }
+	for (let cur = target; after.length < around; ) {
 		aborted(signal);
-		const kids = children.get(cur.id);
-		const next = kids?.find(entry => leafPath.has(entry.id)) ?? kids?.at(-1);
+		const kids = children.get(cur.id), next = kids?.find(e => leafPath.has(e.id)) ?? kids?.at(-1);
 		if (!next || seen.has(next.id)) break;
-		seen.add(next.id); cur = next;
-		if (eligible(cur)) after.push(cur);
+		seen.add(next.id); cur = next; if (eligible(cur)) after.push(cur);
 	}
 	return [...before, target, ...after];
 }
@@ -265,34 +216,26 @@ function neighbors(entries: any[], target: any, leafId: string | undefined, arou
 export async function executeHistory(params: HistoryParams, signal: AbortSignal | undefined, ctx: ExtensionContext, exclusions?: HistoryExclusions) {
 	aborted(signal);
 	if (params.sessionFile !== undefined) {
-		const file = params.sessionFile.replace(/^@/, "");
-		params = { ...params, sessionFile: path.resolve(ctx.cwd, file.startsWith("~/") ? path.join(os.homedir(), file.slice(2)) : file) };
+		const f = params.sessionFile.replace(/^@/, "");
+		params = { ...params, sessionFile: path.resolve(ctx.cwd, f.startsWith("~/") ? path.join(os.homedir(), f.slice(2)) : f) };
 	}
-	const manager = ctx.sessionManager;
-	const currentFile = manager.getSessionFile();
-	const resolvedCurrentFile = currentFile ? resolved(currentFile) : undefined;
-	const currentEntries = manager.getEntries();
-	const sessionDirs = () => [...new Set([manager.getSessionDir(), currentFile && path.dirname(currentFile)].filter((dir): dir is string => !!dir).map(resolved))];
-	const sameFile = (file?: string) => file === undefined || !!resolvedCurrentFile && resolved(file) === resolvedCurrentFile;
+	const manager = ctx.sessionManager, currentFile = manager.getSessionFile(), resolvedCurrent = currentFile ? resolved(currentFile) : undefined, currentEntries = manager.getEntries();
+	const sessionDirs = () => [...new Set([manager.getSessionDir(), currentFile && path.dirname(currentFile)].filter((d): d is string => !!d).map(resolved))];
+	const sameFile = (f?: string) => f === undefined || (!!resolvedCurrent && resolved(f) === resolvedCurrent);
+
 	if (params.action === "search") {
 		if (params.entryId !== undefined || params.sessionFile !== undefined || params.around !== undefined) throw new Error("`entryId`, `sessionFile`, and `around` are only valid for view.");
-		const start = time(params.start, "start");
-		const end = time(params.end, "end");
-		const query = (params.query ?? "").toLowerCase().split("|").map(part => part.trim().split(/\s+/).filter(Boolean)).filter(part => part.length);
+		const start = parseBound(params.start, "start"), end = parseBound(params.end, "end");
+		const query = (params.query ?? "").toLowerCase().split("|").map(p => p.trim().split(/\s+/).filter(Boolean)).filter(p => p.length);
 		if (params.query?.trim() && !query.length) throw new Error("`query` must contain a search term.");
 		if (!query.length && params.kinds === undefined && start === undefined && end === undefined) throw new Error("`query`, `kinds`, `start`, or `end` is required for search.");
 		if (start !== undefined && end !== undefined && start > end) throw new Error("`start` must be before or equal to `end`.");
 		const kinds = params.kinds ?? ["message", "tool_call", "tool_result"];
-		if (!kinds.length || kinds.some(kind => !KINDS.includes(kind))) throw new Error("`kinds` must contain supported entry kinds.");
-		const scope = params.scope ?? "branch";
+		if (!kinds.length || kinds.some(k => !KINDS.includes(k))) throw new Error("`kinds` must contain supported entry kinds.");
+		const kindSet = new Set<Kind>(kinds), scope = params.scope ?? "branch";
 		if (!SCOPES.includes(scope)) throw new Error("`scope` must be branch, tree, cwd, or all.");
-		const offset = integer(params.offset, "offset", 0, 0);
-		const limit = integer(params.limit, "limit", 1, 10);
-		if (!exclusions) {
-			const branch = manager.getBranch();
-			const projection = buildSessionProjection(branch);
-			exclusions = { entryIds: legacyVisibleEntryIds(branch, projection), entries: projection.entries };
-		}
+		const offset = integer(params.offset, "offset", 0, 0), limit = integer(params.limit, "limit", 1, 10);
+		if (!exclusions) { const b = manager.getBranch(), p = buildSessionProjection(b); exclusions = { entryIds: legacyVisibleEntryIds(b, p), entries: p.entries }; }
 		const recordKey = (item: Item) => JSON.stringify([item.kind, item.toolName, item.text]);
 		const excludedRecords = new Map<string, Set<string>>();
 		for (const { sourceEntry, messages } of exclusions.entries) {
@@ -300,109 +243,111 @@ export async function executeHistory(params: HistoryParams, signal: AbortSignal 
 			if (!exclusions.entryIds.has(sourceEntry.id)) continue;
 			const keys = new Set<string>();
 			for (const message of messages) {
-				const effectiveEntry = sourceEntry.type === "message" ? { ...sourceEntry, message }
-					: sourceEntry.type === "custom_message" && "content" in message ? { ...sourceEntry, content: message.content } : sourceEntry;
-				for (const item of items(effectiveEntry)) keys.add(recordKey(item));
+				const eff = sourceEntry.type === "message" ? { ...sourceEntry, message } : sourceEntry.type === "custom_message" && "content" in message ? { ...sourceEntry, content: message.content } : sourceEntry;
+				for (const item of items(eff)) keys.add(recordKey(item));
 			}
 			excludedRecords.set(sourceEntry.id, keys);
 		}
-		const matches: { item: Item; term?: string }[] = [];
-		const scan = async (entries: any[], file?: string, isCurrent = sameFile(file)) => {
+		const queryRxs = query.length && query.every(g => g.every(t => t.length <= 2000 && /^[\x00-\x7f]*$/.test(t))) ? query.map(g => g.map(t => new RegExp(escapeRx(t), "i"))) : undefined;
+		const matchQuery = (text: string): string | undefined | null => {
+			if (!query.length) return undefined;
+			if (queryRxs && !text.includes("\u0130") && !text.includes("\u212a")) { for (let g = 0; g < queryRxs.length; g++) if (queryRxs[g]!.every(r => r.test(text))) return query[g]![0]; return null; }
+			const lower = text.toLowerCase(), m = query.find(g => g.every(t => lower.includes(t)));
+			return m ? m[0] : null;
+		};
+		const hasDate = start !== undefined || end !== undefined, hasMsg = kindSet.has("message") || kindSet.has("tool_call") || kindSet.has("tool_result") || kindSet.has("compaction");
+		const scan = async (entries: any[], file?: string, isCurrent = sameFile(file), scanSignal = signal) => {
+			const out: { item: Item; tsMs?: number; term?: string }[] = [];
 			for (let i = 0; i < entries.length; i++) {
-				if (i > 0 && i % HISTORY_BATCH === 0) await yieldToLoop();
-				aborted(signal);
-				const entry = entries[i];
-				for (const item of items(entry, file)) {
+				if (i > 0 && i % HISTORY_BATCH === 0) await yieldTick();
+				aborted(scanSignal);
+				const entry = entries[i], t = entry.type;
+				if (t === "message" ? !hasMsg : t === "compaction" ? !kindSet.has("compaction") : t === "branch_summary" ? !kindSet.has("branch_summary") : (t === "custom" || t === "custom_message") ? !kindSet.has("custom") : true) continue;
+				let tsMs = hasDate ? parseTs(entry.timestamp) : undefined;
+				if (hasDate && (tsMs === undefined || (start !== undefined && tsMs < start) || (end !== undefined && tsMs > end))) continue;
+				for (const item of items(entry, file, undefined, kindSet)) {
 					if (isCurrent && item.kind !== "compaction" && excludedRecords.get(entry.id)?.has(recordKey(item))) continue;
-					if (!kinds.includes(item.kind)) continue;
-					const timestamp = item.timestamp === undefined ? undefined : Date.parse(item.timestamp);
-					if ((start !== undefined || end !== undefined) && (timestamp === undefined || start !== undefined && timestamp < start || end !== undefined && timestamp > end)) continue;
-					const terms = query.find(group => group.every(term => item.text.toLowerCase().includes(term)));
-					if (query.length && !terms) continue;
-					matches.push({ item, term: terms?.[0] });
-					break;
+					const term = matchQuery(item.text);
+					if (term === null) continue;
+					if (!hasDate) tsMs = parseTs(entry.timestamp);
+					out.push({ item, tsMs, term }); break;
 				}
 			}
+			return out;
 		};
-		if (scope === "tree" || scope === "branch") await scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
-		else for (const file of sessionFiles(sessionDirs(), resolvedCurrentFile, signal)) {
-			aborted(signal);
-			const isCurrent = !!resolvedCurrentFile && file === resolvedCurrentFile;
-			if (!isCurrent && scope === "cwd") {
-				const header = await readSessionHeader(file, signal);
-				if (!header || header.hasHeader && header.cwd !== ctx.cwd) continue;
+		let matches: { item: Item; tsMs?: number; term?: string }[] = [];
+		if (scope === "tree" || scope === "branch") {
+			matches = await scan(scope === "branch" ? manager.getBranch() : currentEntries, currentFile, true);
+		} else {
+			const prefilter = buildPrefilter(query, kindSet), root = path.join(getAgentDir(), "sessions");
+			const subdirs = fs.existsSync(root) ? fs.readdirSync(root, { withFileTypes: true }).filter(d => (aborted(signal), d.isDirectory())).map(d => path.join(root, d.name)) : [];
+			const fileSet = new Set<string>(resolvedCurrent ? [resolvedCurrent] : []);
+			for (const dir of [...subdirs, ...sessionDirs()]) { aborted(signal); if (fs.existsSync(dir)) for (const name of fs.readdirSync(dir)) if (name.endsWith(".jsonl")) fileSet.add(resolved(path.join(dir, name))); }
+			const files = [...fileSet];
+			const processFile = async (file: string, s?: AbortSignal) => {
+				aborted(s);
+				if (resolvedCurrent && file === resolvedCurrent) return scan(currentEntries, file, true, s);
+				if (scope === "cwd") { const h = await readSessionHeader(file, s); if (!h || (h.hasHeader && h.cwd !== ctx.cwd)) return []; }
+				const parsed = await parsedSession(file, s, prefilter, scope === "cwd");
+				return parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd) ? scan(parsed.entries, file, false, s) : [];
+			};
+			const sizes = files.map(f => { try { const st = fs.statSync(f); return st.isFile() ? st.size : -1; } catch { return -1; } });
+			for (let i = 0; i < files.length; ) {
+				aborted(signal);
+				const group: string[] = [];
+				for (let bytes = 0; i < files.length && group.length < 16 && (!group.length || (sizes[i]! >= 0 && bytes + sizes[i]! <= 4 * 1024 * 1024)); i++) {
+					group.push(files[i]!);
+					if (sizes[i]! < 0) { i++; break; }
+					bytes += sizes[i]!;
+				}
+				const ac = new AbortController(), bs = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
+				const tasks = group.map(f => processFile(f, bs).catch(e => { ac.abort(); throw e; }));
+				for (const batch of await Promise.all(tasks)) for (const m of batch) matches.push(m);
 			}
-			const parsed = isCurrent ? { cwd: ctx.cwd, entries: currentEntries } : await parsedSession(file, signal);
-			if (parsed && (scope !== "cwd" || parsed.cwd === ctx.cwd)) await scan(parsed.entries, file, isCurrent);
 		}
-		// One without a time sorts as the oldest.
-		matches.sort((a, b) => (b.item.timestamp ?? "").localeCompare(a.item.timestamp ?? ""));
-		const seen = new Set<string>();
-		const unique = matches.filter(({ item }) => {
-			const key = `${item.entryId}\0${item.kind}\0${item.timestamp}`;
-			if (seen.has(key)) return false;
-			seen.add(key); return true;
-		});
-		const selected = unique.slice(offset, offset + limit);
-		const page = boundedRows(selected.map(({ item, term }) => row(item, term, scope === "cwd" || scope === "all")));
-		const next = offset + page.shown;
-		const notice = next < unique.length && page.shown ? `\n\n[${unique.length - next} more results. Use offset=${next} to continue.]` : "";
-		return result((page.text || "No matching entries.") + notice, { results: selected.slice(0, page.shown).map(({ item: { text, ...metadata } }) => metadata), total: unique.length, offset, limit });
+		aborted(signal);
+		matches.sort((a, b) => (b.tsMs ?? -Infinity) - (a.tsMs ?? -Infinity));
+		const seen = new Set<string>(), unique = matches.filter(({ item, tsMs }) => { const k = `${item.entryId}\0${item.kind}\0${tsMs}`; return !seen.has(k) && (seen.add(k), true); });
+		const selected = unique.slice(offset, offset + limit), showFile = scope === "cwd" || scope === "all";
+		const page = boundedRows(selected.length, i => { const m = selected[i]!; if (m.tsMs !== undefined) m.item.timestamp = new Date(m.tsMs).toISOString(); return row(m.item, m.term, showFile); });
+		const next = offset + page.shown, notice = next < unique.length && page.shown ? `\n\n[${unique.length - next} more results. Use offset=${next} to continue.]` : "";
+		return makeResult((page.text || "No matching entries.") + notice, { results: selected.slice(0, page.shown).map(({ item: { text, ...metadata } }) => metadata), total: unique.length, offset, limit });
 	}
 	if (params.action !== "view") throw new Error(`Unknown history action: ${params.action}`);
-	if (!params.entryId) {
-		if (params.around !== undefined) throw new Error("`around` requires `entryId`.");
-		if (params.sessionFile !== undefined) throw new Error("`sessionFile` requires `entryId`.");
-		throw new Error("`entryId` is required for view.");
-	}
+	if (!params.entryId) throw new Error(params.around !== undefined ? "`around` requires `entryId`." : params.sessionFile !== undefined ? "`sessionFile` requires `entryId`." : "`entryId` is required for view.");
 	for (const name of ["query", "kinds", "start", "end", "scope"] as const) if (params[name] !== undefined) throw new Error(`\`${name}\` is only valid for search.`);
-	const around = integer(params.around, "around", 0, 0);
+	const around = integer(params.around, "around", 0, 0), offset = integer(params.offset, "offset", 1, 1);
 	if (around > 20) throw new Error("`around` must not exceed 20.");
-	const offset = integer(params.offset, "offset", 1, 1);
 	if (params.limit !== undefined) integer(params.limit, "limit", 1, 1);
-	let entries = currentEntries;
-	let leafId = manager.getLeafId() ?? manager.getBranch().at(-1)?.id;
+	let entries = currentEntries, leafId = manager.getLeafId() ?? manager.getBranch().at(-1)?.id;
 	if (!sameFile(params.sessionFile)) {
 		const file = params.sessionFile!;
-		const allowed = [path.join(getAgentDir(), "sessions"), ...sessionDirs()].some(dir => {
-			const relative = path.relative(resolved(dir), resolved(file));
-			return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-		});
-		if (!allowed || path.extname(file) !== ".jsonl") throw new Error("`sessionFile` must be within the configured session directories.");
-		entries = (await parsedSession(file, signal))?.entries ?? [];
-		leafId = entries.at(-1)?.id;
+		if (![path.join(getAgentDir(), "sessions"), ...sessionDirs()].some(d => isSubpath(resolved(d), resolved(file))) || path.extname(file) !== ".jsonl") throw new Error("`sessionFile` must be within the configured session directories.");
+		entries = (await parsedSession(file, signal))?.entries ?? []; leafId = entries.at(-1)?.id;
 	}
-	const entryId = params.entryId;
-	const exact = entries.find(entry => entry.id === entryId);
-	const candidates = exact ? [exact] : entries.filter(entry => entry.id?.startsWith(entryId));
-	if (candidates.length > 1) throw new Error(`\`entryId\` is ambiguous: ${candidates.slice(0, 20).map(entry => entry.id).join(", ")}${candidates.length > 20 ? ` (${candidates.length - 20} more)` : ""}`);
-	const entry = candidates[0];
-	const item = entry && items(entry, params.sessionFile ?? currentFile)[0];
+	const exact = entries.find(e => e.id === params.entryId), candidates = exact ? [exact] : entries.filter(e => e.id?.startsWith(params.entryId!));
+	if (candidates.length > 1) throw new Error(`\`entryId\` is ambiguous: ${candidates.slice(0, 20).map(e => e.id).join(", ")}${candidates.length > 20 ? ` (${candidates.length - 20} more)` : ""}`);
+	const entry = candidates[0], tsMs = entry ? parseTs(entry.timestamp) : undefined, file = params.sessionFile ?? currentFile;
+	const item = entry && items(entry, file, tsMs !== undefined ? new Date(tsMs).toISOString() : undefined)[0];
 	if (!item) throw new Error(`No entry ${params.entryId} in ${params.sessionFile ? displayPath(params.sessionFile) : "this Session"}.`);
 	if (around) {
 		const range = neighbors(entries, entry, leafId, around, signal);
-		const records = range.map(candidate => items(candidate, params.sessionFile ?? currentFile)[0]);
-		const targetIndex = range.indexOf(entry);
-		const page = boundedRows(records.map(record => row(record)), targetIndex);
-		return result(page.text, { entryId: entry.id, sessionFile: params.sessionFile ?? currentFile, around, results: records.slice(page.start, page.start + page.shown).map(({ text, ...metadata }) => metadata), total: records.length, shown: page.shown });
+		const records = range.map(c => { const t = parseTs(c.timestamp); return items(c, file, t !== undefined ? new Date(t).toISOString() : undefined)[0]!; });
+		const page = boundedRows(records.length, i => row(records[i]!), range.indexOf(entry));
+		return makeResult(page.text, { entryId: entry.id, sessionFile: file, around, results: records.slice(page.start, page.start + page.shown).map(({ text, ...metadata }) => metadata), total: records.length, shown: page.shown });
 	}
 	const body = entry.type === "message" && "content" in entry.message && item.kind !== "compaction" ? textContent(entry.message.content, true) : item.text;
 	const lines = body.split("\n");
 	if (offset > lines.length) throw new Error(`\`offset\` ${offset} is beyond end of entry (${lines.length} lines total).`);
-	const end = Math.min(lines.length, offset - 1 + (params.limit ?? lines.length));
-	const selected = lines.slice(offset - 1, end).join("\n");
-	const truncation = truncateHead(selected);
+	const end = Math.min(lines.length, offset - 1 + (params.limit ?? lines.length)), selected = lines.slice(offset - 1, end).join("\n"), truncation = truncateHead(selected);
 	aborted(signal);
 	if (truncation.firstLineExceedsLimit) {
-		const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-tape-"));
-		const fullOutputPath = path.join(directory, "output.txt");
+		const fullOutputPath = path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-tape-")), "output.txt");
 		await fs.promises.writeFile(fullOutputPath, selected, "utf8");
 		const notice = `[Line ${offset} is ${formatSize(Buffer.byteLength(lines[offset - 1]))}, exceeds ${formatSize(truncation.maxBytes)} limit. Full output: ${fullOutputPath} (entry lines ${offset}-${end})]`;
-		const continuation = end < lines.length ? `\n\n[Read the full page file before continuing. Use offset=${end + 1} to continue.]` : "";
-		return result(`${header(item)}\n${notice}${continuation}`, { entryId: entry.id, sessionFile: params.sessionFile ?? currentFile, offset, limit: params.limit ?? null, totalLines: lines.length, shownLines: 0, truncation, fullOutputPath });
+		return makeResult(`${header(item)}\n${notice}${end < lines.length ? `\n\n[Read the full page file before continuing. Use offset=${end + 1} to continue.]` : ""}`, { entryId: entry.id, sessionFile: file, offset, limit: params.limit ?? null, totalLines: lines.length, shownLines: 0, truncation, fullOutputPath });
 	}
-	const shownLines = truncation.truncated ? truncation.outputLines : end - offset + 1;
-	const next = offset + shownLines;
+	const shownLines = truncation.truncated ? truncation.outputLines : end - offset + 1, next = offset + shownLines;
 	const notice = next <= lines.length ? `\n\n[Showing lines ${offset}-${next - 1} of ${lines.length}${truncation.truncatedBy === "bytes" ? ` (${formatSize(truncation.maxBytes)} limit)` : ""}. Use offset=${next} to continue.]` : "";
-	return result(`${header(item)}\n${truncation.content}${notice}`, { entryId: entry.id, sessionFile: params.sessionFile ?? currentFile, offset, limit: params.limit ?? null, totalLines: lines.length, shownLines, ...(truncation.truncated ? { truncation } : {}) });
+	return makeResult(`${header(item)}\n${truncation.content}${notice}`, { entryId: entry.id, sessionFile: file, offset, limit: params.limit ?? null, totalLines: lines.length, shownLines, ...(truncation.truncated ? { truncation } : {}) });
 }
