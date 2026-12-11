@@ -4,7 +4,7 @@ import {
 	type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext, type SessionEntry, type SessionProjection,
 } from "@earendil-works/pi-coding-agent";
 import { retryDelayMs } from "@earendil-works/pi-ai";
-import { keepFactor } from "./token-estimate.js";
+import { billedFactor, cjkSurcharge } from "./token-estimate.js";
 
 /** What a compaction's summary and a branch summary ask for after their opening, word for word the same. */
 export const SUMMARY_RULES = `Write it so you can keep working without what it replaces. Keep the user's requests, constraints, decisions, and corrections, in their words where it matters. Copy names, paths, ids, and numbers exactly. Say what is done and what is still open, including what is still running or awaited, and mark what the user has not confirmed as tentative.
@@ -30,12 +30,19 @@ export function keptEntryId(projected: SessionProjection["entries"], visible: Se
 		return messages.filter(message => message.role !== "system").map(message => ({ ...sourceEntry, type: "message" as const, message }));
 	});
 	if (!entries.length) return undefined;
-	// Pi estimates what to keep, which it may count several times short of (keepFactor); as many times less of it,
-	// billed by what came after the compaction in effect, which Pi puts first, as the requests before it were billed for a
-	// context it cut.
+	// Pi estimates what to keep, which it may count several times short of: as many times less of it as the conversation
+	// was billed for after the compaction in effect, which Pi puts first, as the requests before it were billed for a
+	// context it cut; before it was billed for enough, as much as Pi estimates of the newest messages that, with a token
+	// for each CJK character, take it.
+	const messages = entries.map(entry => (entry as Extract<SessionEntry, { type: "message" }>).message);
 	const compacted = projected[0]?.sourceEntry.type === "compaction" ? Date.parse(projected[0].sourceEntry.timestamp) : -Infinity;
-	const factor = keepFactor(entries.map(entry => (entry as Extract<SessionEntry, { type: "message" }>).message), estimateTokens, compacted);
-	const cut = findCutPoint(entries, 0, entries.length, Math.round(keepRecentTokens / factor));
+	const factor = billedFactor(messages, estimateTokens, compacted);
+	let budget = factor === undefined ? 0 : keepRecentTokens / factor;
+	for (let index = messages.length - 1, taken = 0; factor === undefined && index >= 0 && taken < keepRecentTokens; index--) {
+		budget += estimateTokens(messages[index]);
+		taken += estimateTokens(messages[index]) + cjkSurcharge(messages[index]);
+	}
+	const cut = findCutPoint(entries, 0, entries.length, Math.round(budget));
 	if (cut.firstKeptEntryIndex === 0) return undefined;
 	return entries[cut.firstKeptEntryIndex]?.id;
 }

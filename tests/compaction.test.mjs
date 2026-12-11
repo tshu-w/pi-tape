@@ -302,10 +302,9 @@ test("the cut point is told only by the newest model since the latest compaction
 	assert.notEqual(keep(cjk, 250), keep(cjk.map((message) => message.role === "user" ? textMessage("user", "a".repeat(400)) : message), 250));
 });
 
-test("the keep factor is billed only after the compaction in effect, and counts CJK over all the text kept, images too", async () => {
+test("the keep factor is billed only after the compaction in effect; unbilled, CJK counts where it is, images as Pi counts them", async () => {
 	const jiti = (await import("jiti")).createJiti(import.meta.url);
 	const { keptEntryId } = await jiti.import("../extensions/compaction.ts");
-	const { keepFactor } = await jiti.import("../extensions/token-estimate.ts");
 	const { estimateTokens } = await import("@earendil-works/pi-coding-agent");
 	const answer = (input, timestamp) => ({ role: "assistant", content: [{ type: "text", text: "ok" }], provider: "p", model: "m", stopReason: "stop", timestamp,
 		usage: { input, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: input + 1, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
@@ -317,10 +316,10 @@ test("the keep factor is billed only after the compaction in effect, and counts 
 	const visible = new Set(["c1", "c2", ...kept.map((_, index) => `m${index}`)]);
 	const unbilled = kept.map((message) => message.role === "assistant" ? { ...message, usage: undefined } : message);
 	assert.equal(keptEntryId(projected(kept), visible, 2500), keptEntryId(projected(unbilled), visible, 2500));
-	// CJK text kept from before the compaction counts, after a short English exchange.
-	const cjk = [at(textMessage("user", "中".repeat(4000)), 1000), at(textMessage("user", "hi"), 4000), answer(3000, 4001)];
-	assert.equal(keepFactor(cjk, estimateTokens, 3000), 4);
-	// An image's estimate is kept as Pi's.
-	const image = { role: "user", content: [{ type: "text", text: "中".repeat(1600) }, { type: "image", data: "", mimeType: "image/png" }], timestamp: 1 };
-	assert.equal(keepFactor([image], estimateTokens), Math.round(((estimateTokens(image) + 1200) / estimateTokens(image)) * 10) / 10);
+	// Unbilled, CJK text counts a token a character where it is, kept from before the compaction too, and images as Pi counts them.
+	const keep = (messages, tokens) => keptEntryId(messages.map((message, index) => ({ sourceEntry: messageEntry(`m${index}`, message), messages: [message] })), new Set(messages.map((_, index) => `m${index}`)), tokens);
+	assert.equal(keep([at(textMessage("user", "中".repeat(4000)), 1000), at(textMessage("user", "a".repeat(2400)), 4000), at(textMessage("user", "a".repeat(2400)), 4001)], 1000), "m1");
+	const image = { role: "user", content: [{ type: "text", text: "中".repeat(1600) }, { type: "image", data: "", mimeType: "image/png" }], timestamp: 2 };
+	assert.equal(estimateTokens(image), 1600);
+	assert.equal(keep([at(textMessage("user", "a".repeat(4000)), 1), image], 2000), "m1");
 });
