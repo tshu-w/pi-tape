@@ -2,16 +2,15 @@ import "./isolated.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { loadTape, makeAgentDir, textMessage } from "./harness.mjs";
+import { loadExtension, loadTape, makeAgentDir, mockStream, stopReply, textMessage } from "./harness.mjs";
 
 makeAgentDir();
-const { createJiti } = await import("jiti");
-const { SUMMARY_RULES, COMPACTION_OPENING } = await createJiti(import.meta.url).import("../extensions/compaction.ts");
+const { SUMMARY_RULES, COMPACTION_OPENING } = await loadExtension("compaction");
 const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const THIRD = "The conversation will continue from there on another branch, so write it as a record of this one, not as instructions.";
 
 /** A Session of `turns`, [user, assistant] texts, and what a navigation that leaves from the entry `leave` on asks for. */
-async function navigate(turns, { leave, edit, reply = { stopReason: "stop", content: [{ type: "text", text: "What happened." }], usage }, preparation = {}, aborted = false } = {}) {
+async function navigate(turns, { leave, edit, reply = stopReply("What happened.", { usage }), preparation = {}, aborted = false } = {}) {
 	const session = SessionManager.inMemory("/work");
 	const ids = turns.flatMap(([user, assistant]) => [session.appendMessage(textMessage("user", user)), session.appendMessage(textMessage("assistant", assistant))]);
 	if (edit) session.appendContextEdit(ids[edit.at], edit.replacement);
@@ -20,7 +19,7 @@ async function navigate(turns, { leave, edit, reply = { stopReason: "stop", cont
 		cwd: "/work",
 		sessionManager: session,
 		model: { compat: {} },
-		modelRegistry: { streamSimple(_model, context) { requests.push(context.messages); return { result: async () => reply }; } },
+		modelRegistry: mockStream((_model, context) => { requests.push(context.messages); return reply; }),
 		getContextUsage: () => ({ tokens: 0, contextWindow: 1000000 }),
 	};
 	const { handlers } = await loadTape();

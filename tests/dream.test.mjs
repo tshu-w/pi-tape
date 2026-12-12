@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import test from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import { loadDreamModule, loadTape, makeAgentDir, textMessage, writeSession } from "./harness.mjs";
+import { loadExtension, loadTape, makeAgentDir, messageEntry, plainTheme, textMessage, writeSession } from "./harness.mjs";
 
 const agentDir = makeAgentDir();
 const spawned = [];
@@ -29,18 +29,32 @@ fs.statSync = (file, ...rest) => {
 };
 syncBuiltinESMExports();
 
-const dream = await loadDreamModule();
+const dream = await loadExtension("dream");
 const { handlers, appended, entryRenderers } = await loadTape();
 const dreamDir = path.join(agentDir, "tape", "dream");
+const statePath = path.join(dreamDir, "state.json");
+const lockPath = path.join(dreamDir, "lock");
+const HOUR = 60 * 60_000;
 const iso = (ms) => new Date(ms).toISOString();
-const entry = (id, time, message) => ({ type: "message", id, timestamp: iso(time), message });
+const entry = (id, time, message) => messageEntry(id, message, iso(time));
 const tui = { mode: "tui", isIdle: () => true };
 const writeSettings = (settings) => fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ "pi-tape": { dream: settings } }));
+const readState = () => JSON.parse(fs.readFileSync(statePath, "utf-8"));
+const writeState = (state) => fs.writeFileSync(statePath, JSON.stringify(state));
+const renderNotice = (item) => entryRenderers["tape-dream"](item, { expanded: false }, plainTheme).render(200).map((line) => line.trimEnd()).filter(Boolean);
+const withDreamRun = async (fn) => {
+	process.env.PI_TAPE_DREAM = "1";
+	try {
+		handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
+		return await fn();
+	} finally {
+		delete process.env.PI_TAPE_DREAM;
+	}
+};
 
 test("dream starts only when due, after enough messages the user typed", async () => {
-	const hour = 60 * 60_000;
 	// In the past, so the hourly check gate leaves later tests free to start a run.
-	const now = Date.now() - 3 * hour;
+	const now = Date.now() - 3 * HOUR;
 	writeSettings({ enabled: false, minMessages: 2 });
 	assert.equal(await dream.maybeStartDream("tui", now), "disabled");
 
@@ -57,17 +71,18 @@ test("dream starts only when due, after enough messages the user typed", async (
 	assert.equal(await dream.maybeStartDream("tui", now + 60_000), "checked-recently");
 
 	fs.appendFileSync(file, `\n${JSON.stringify(entry("typed-2", now - 60_000, textMessage("user", "second")))}\n`);
-	assert.equal(await dream.maybeStartDream("tui", now + hour), "started");
+	assert.equal(await dream.maybeStartDream("tui", now + HOUR), "started");
 	assert.equal(spawned.length, 1);
 	assert.equal(spawned[0].options.env.PI_TAPE_DREAM, "1");
 	assert.equal(spawned[0].options.detached, true);
 	assert.ok(["-p", "--no-session", "--no-mcp"].every((arg) => spawned[0].args.includes(arg)));
 	assert.equal(spawned[0].args.includes("--model"), false);
-	assert.ok(fs.existsSync(path.join(dreamDir, "lock")));
-	const { id } = JSON.parse(fs.readFileSync(path.join(dreamDir, "state.json"), "utf-8")).lastRun;
+	assert.ok(fs.existsSync(lockPath));
+	const { id } = readState().lastRun;
 	assert.match(id, /^\d{4}-\d{2}-\d{2}-\d{4}$/);
 	assert.ok(fs.existsSync(path.join(dreamDir, `${id}.md`)));
-	assert.equal(await dream.maybeStartDream("tui", now + 2 * hour), "not-due");
+	assert.equal(await dream.maybeStartDream("tui", now + 2 * HOUR), "not-due");
+	assert.equal(spawned.length, 1);
 });
 
 test("a dream run edits only memory files and the next startup shows its diff once", async () => {
@@ -79,9 +94,7 @@ test("a dream run edits only memory files and the next startup shows its diff on
 	const ctx = { cwd: agentDir };
 	const call = (toolName, input) => handlers.tool_call({ type: "tool_call", toolName, toolCallId: "call", input }, ctx);
 
-	process.env.PI_TAPE_DREAM = "1";
-	try {
-		handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
+	await withDreamRun(async () => {
 		assert.equal(await call("edit", { path: "tape/memory/MEMORY.md" }), undefined);
 		assert.equal(await call("edit", { path: `@${index}` }), undefined);
 		assert.equal(await call("edit", { path: "tape/memory/my\u00A0note.md" }), undefined);
@@ -90,7 +103,7 @@ test("a dream run edits only memory files and the next startup shows its diff on
 		fs.symlinkSync(path.join(agentDir, "outside.md"), path.join(memory, "outside-link.md"));
 		assert.equal((await call("write", { path: path.join(memory, "outside-link.md") }))?.block, true);
 		assert.equal((await call("bash", { command: "touch /tmp/elsewhere" }))?.block, true);
-		const running = JSON.parse(fs.readFileSync(path.join(dreamDir, "state.json"), "utf-8")).lastRun;
+		const running = readState().lastRun;
 		assert.equal(fs.readFileSync(path.join(dreamDir, running.id, "MEMORY.md"), "utf-8"), "- old\n");
 		for (const target of ["AGENTS.md", "skills/x/SKILL.md", "tape/memory/../notes.md", "/tmp/elsewhere.md"]) {
 			assert.equal((await call("edit", { path: target }))?.block, true, target);
@@ -102,11 +115,8 @@ test("a dream run edits only memory files and the next startup shows its diff on
 		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "## Changes\n- MEMORY.md: merged\n## Suggestions\n- AGENTS.md: keep a shared rule to avoid repetition\n  - evidence: e1" }] }] }, ctx);
 		handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
 		handlers.session_shutdown({ type: "session_shutdown" }, ctx);
-	} finally {
-		delete process.env.PI_TAPE_DREAM;
-	}
+	});
 
-	const readState = () => JSON.parse(fs.readFileSync(path.join(dreamDir, "state.json"), "utf-8"));
 	const { lastRun, lastSuccess } = readState();
 	assert.equal(lastSuccess, lastRun.startedAt);
 	assert.deepEqual(fs.readdirSync(path.join(dreamDir, lastRun.id)), ["MEMORY.md"]);
@@ -117,44 +127,34 @@ test("a dream run edits only memory files and the next startup shows its diff on
 	assert.equal(appended.length, 1);
 	assert.equal(appended[0].data.text, `Dream: 2 files changed · 1 suggestion · report: ${path.join(dreamDir, `${lastRun.id}.md`)}`);
 	initTheme("dark", false);
-	const theme = { bold: (text) => text, fg: (_color, text) => text };
-	const rendered = entryRenderers["tape-dream"](appended[0], { expanded: false }, theme).render(200).map((line) => line.trimEnd()).filter(Boolean);
-	assert.deepEqual(rendered, [` ${appended[0].data.text}`]);
+	assert.deepEqual(renderNotice(appended[0]), [` ${appended[0].data.text}`]);
 });
 
 test("a dream run shut down before settling or after an aborted settle fails as interrupted", async () => {
-	const statePath = path.join(dreamDir, "state.json");
-	const { lastSuccess } = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	const { lastSuccess } = readState();
 	for (const [id, settleAborted] of [["interrupted", false], ["aborted", true]]) {
-		fs.writeFileSync(statePath, JSON.stringify({ lastSuccess, lastRun: { id, since: lastSuccess, startedAt: iso(Date.now()), noticed: false } }));
-		process.env.PI_TAPE_DREAM = "1";
-		try {
-			handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
+		writeState({ lastSuccess, lastRun: { id, since: lastSuccess, startedAt: iso(Date.now()), noticed: false } });
+		await withDreamRun(async () => {
 			if (settleAborted) {
 				handlers.agent_end({ type: "agent_end", messages: [textMessage("assistant", "partial")] }, { cwd: agentDir });
 				await handlers.agent_settled({ type: "agent_settled", aborted: true }, { cwd: agentDir });
 			}
 			handlers.session_shutdown({ type: "session_shutdown" }, { cwd: agentDir });
-		} finally {
-			delete process.env.PI_TAPE_DREAM;
-		}
-		const state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+		});
+		const state = readState();
 		assert.equal(state.lastSuccess, lastSuccess);
 		assert.match(state.lastRun.error, /interrupted/);
 	}
 });
 
 test("a dream run that reaches 50 tool rounds stops and fails with the turn limit", async () => {
-	const statePath = path.join(dreamDir, "state.json");
-	const { lastSuccess } = JSON.parse(fs.readFileSync(statePath, "utf-8"));
-	fs.writeFileSync(statePath, JSON.stringify({ lastSuccess, lastRun: { id: "limited", since: lastSuccess, startedAt: iso(Date.now()), noticed: false } }));
+	const { lastSuccess } = readState();
+	writeState({ lastSuccess, lastRun: { id: "limited", since: lastSuccess, startedAt: iso(Date.now()), noticed: false } });
 	fs.writeFileSync(path.join(dreamDir, "limited.md"), "partial report\n");
 	let aborts = 0;
 	const ctx = { cwd: agentDir, abort: () => aborts++ };
 	const round = { type: "turn_end", entries: [], toolResults: [{ role: "toolResult" }] };
-	process.env.PI_TAPE_DREAM = "1";
-	try {
-		handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
+	await withDreamRun(async () => {
 		handlers.turn_end({ type: "turn_end", entries: [], toolResults: [] }, ctx);
 		for (let i = 0; i < 49; i++) handlers.turn_end(round, ctx);
 		assert.equal(aborts, 0);
@@ -163,10 +163,8 @@ test("a dream run that reaches 50 tool rounds stops and fails with the turn limi
 		handlers.agent_end({ type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted", content: [] }] }, ctx);
 		await handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
 		handlers.session_shutdown({ type: "session_shutdown" }, ctx);
-	} finally {
-		delete process.env.PI_TAPE_DREAM;
-	}
-	const state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	});
+	const state = readState();
 	assert.equal(state.lastSuccess, lastSuccess);
 	assert.equal(state.lastRun.error, "the run ended turn_limit");
 	assert.equal(fs.readFileSync(path.join(dreamDir, "limited.md"), "utf-8"), "Dream failed: the run ended turn_limit\nNo changes\n\npartial report\n");
@@ -207,22 +205,22 @@ test("dream input writes each entry as pi-domo's, as Pi's compaction writes a co
 
 test("a dream process that exits without a result is shown by the session that started it", async () => {
 	writeSettings({ enabled: true, minMessages: 0 });
-	const statePath = path.join(dreamDir, "state.json");
-	fs.writeFileSync(statePath, JSON.stringify({ lastAttempt: iso(Date.now() - 2 * 86_400_000) }));
+	writeState({ lastAttempt: iso(Date.now() - 2 * 86_400_000) });
 	const shown = appended.length;
+	const spawnedBefore = spawned.length;
 	handlers.session_start({ type: "session_start", reason: "startup" }, tui);
-	for (let i = 0; i < 200 && spawned.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+	for (let i = 0; i < 200 && spawned.length <= spawnedBefore; i++) await new Promise((resolve) => setTimeout(resolve, 10));
 
-	const { lastRun } = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	const { lastRun } = readState();
 	assert.equal(lastRun.pid, 999999);
-	assert.equal(spawned[1].args.includes("--model"), false);
+	assert.equal(spawned[spawnedBefore].args.includes("--model"), false);
 	fs.writeFileSync(path.join(dreamDir, `${lastRun.id}.md`), 'Error: Model "x/y" not found\n');
-	spawned[1].listeners.exit();
+	spawned[spawnedBefore].listeners.exit();
 	assert.equal(appended.length, shown + 1);
 	assert.match(appended.at(-1).data.text, /^Dream failed: .*Model "x\/y" not found · no changes · report: /);
 	assert.equal(appended.at(-1).data.failed, true);
-	assert.equal(JSON.parse(fs.readFileSync(statePath, "utf-8")).lastRun.noticed, true);
-	assert.equal(fs.existsSync(path.join(dreamDir, "lock")), false);
+	assert.equal(readState().lastRun.noticed, true);
+	assert.equal(fs.existsSync(lockPath), false);
 });
 
 test("dream settings validate types and report each invalid field", () => {
@@ -264,104 +262,85 @@ test("an entry alone past 200 KiB is cut there, with Pi's mark", () => {
 });
 
 test("a dream run that stops short of a complete report fails", async () => {
-	const statePath = path.join(dreamDir, "state.json");
 	const lastSuccess = "2026-12-01T00:00:00.000Z";
 	for (const [id, message, error] of [
 		["cut", { role: "assistant", stopReason: "length", content: [{ type: "text", text: "## Changes" }] }, "the run ended without a complete report"],
 		["empty", { role: "assistant", stopReason: "stop", content: [{ type: "text", text: " " }] }, "the run ended without a complete report"],
 	]) {
-		fs.writeFileSync(statePath, JSON.stringify({ lastSuccess, lastRun: { id, since: lastSuccess, startedAt: iso(Date.now()), noticed: false } }));
-		process.env.PI_TAPE_DREAM = "1";
-		try {
-			handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
+		writeState({ lastSuccess, lastRun: { id, since: lastSuccess, startedAt: iso(Date.now()), noticed: false } });
+		await withDreamRun(async () => {
 			handlers.agent_end({ type: "agent_end", messages: [message] }, { cwd: agentDir });
 			await handlers.agent_settled({ type: "agent_settled", aborted: false }, { cwd: agentDir });
 			handlers.session_shutdown({ type: "session_shutdown" }, { cwd: agentDir });
-		} finally {
-			delete process.env.PI_TAPE_DREAM;
-		}
-		const state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+		});
+		const state = readState();
 		assert.equal(state.lastSuccess, lastSuccess);
 		assert.equal(state.lastRun.error, error);
 	}
 });
 
 test("no-change and failed notices are one line with the report link", () => {
-	const theme = { bold: (text) => text, fg: (_color, text) => text };
 	for (const [data, line] of [
 		[{ summary: "no changes", report: "/report.md" }, " Dream: no changes · report: /report.md"],
 		[{ summary: "", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · report: /report.md"],
 		[{ summary: "1 file changed", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · 1 file changed · report: /report.md"],
-		[{ summary: "1 file changed", error: "failed request", report: "/report.md" }, " Dream: Failed: failed request · 1 file changed · report: /report.md"],
 	]) {
-		assert.deepEqual(entryRenderers["tape-dream"]({ data }, { expanded: false }, theme).render(200).map((text) => text.trimEnd()).filter(Boolean), [line]);
+		assert.deepEqual(renderNotice({ data }), [line]);
 	}
 });
 
-test("a fresh lock excludes another run, while a lock older than two hours is ignored", async () => {
-	const hour = 60 * 60_000;
-	const now = Date.now() + 5 * hour;
+const writeLock = (content, mtimeMs) => {
+	fs.writeFileSync(lockPath, content);
+	fs.utimesSync(lockPath, mtimeMs / 1000, mtimeMs / 1000);
+};
+const prepareDueLock = (now, lockContent, mtimeMs = now - 3 * HOUR) => {
 	writeSettings({ enabled: true, minMessages: 0 });
-	fs.writeFileSync(path.join(dreamDir, "state.json"), JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
-	const lock = path.join(dreamDir, "lock");
-	fs.writeFileSync(lock, "other process");
-	fs.utimesSync(lock, now / 1000, now / 1000);
+	writeState({ lastAttempt: iso(now - 48 * HOUR) });
+	if (lockContent !== undefined) writeLock(lockContent, mtimeMs);
+};
+
+test("a fresh lock excludes another run, while a lock older than two hours is ignored", async () => {
+	const now = Date.now() + 5 * HOUR;
+	prepareDueLock(now, "other process", now);
 	assert.equal(await dream.maybeStartDream("tui", now), "locked");
-	fs.utimesSync(lock, (now - 3 * hour) / 1000, (now - 3 * hour) / 1000);
-	assert.equal(await dream.maybeStartDream("tui", now + hour), "started");
+	fs.utimesSync(lockPath, (now - 3 * HOUR) / 1000, (now - 3 * HOUR) / 1000);
+	assert.equal(await dream.maybeStartDream("tui", now + HOUR), "started");
 });
 
 test("lock mutex excludes concurrent acquisition, recovers after crash, and preserves newer owners", async () => {
-	const hour = 60 * 60_000;
-	const now = Date.now() + 10 * hour;
-	writeSettings({ enabled: true, minMessages: 0 });
-	const statePath = path.join(dreamDir, "state.json");
-	fs.writeFileSync(statePath, JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
-	const lock = path.join(dreamDir, "lock");
-	const mutex = `${lock}.mutex`;
-	fs.writeFileSync(lock, "999999 2026-01-01T00:00:00.000Z stale-id\n");
-	fs.utimesSync(lock, (now - 3 * hour) / 1000, (now - 3 * hour) / 1000);
+	const now = Date.now() + 10 * HOUR;
+	const mutex = `${lockPath}.mutex`;
+	prepareDueLock(now, "999999 2026-01-01T00:00:00.000Z stale-id\n");
 
 	// Live mutex blocks concurrent acquisition and leaves the lock untouched.
 	fs.mkdirSync(mutex);
 	const live = path.join(mutex, `${process.pid}-live`);
 	fs.writeFileSync(live, "");
 	assert.equal(await dream.maybeStartDream("tui", now), "locked");
-	assert.match(fs.readFileSync(lock, "utf-8"), /stale-id/);
+	assert.match(fs.readFileSync(lockPath, "utf-8"), /stale-id/);
 
 	// Dead mutex from a crashed reclaimer is automatically recovered.
 	fs.renameSync(live, path.join(mutex, "2147483647-dead"));
-	assert.equal(await dream.maybeStartDream("tui", now + 2 * hour), "started");
+	assert.equal(await dream.maybeStartDream("tui", now + 2 * HOUR), "started");
 	assert.equal(fs.existsSync(mutex), false);
-	const newLockContent = fs.readFileSync(lock, "utf-8");
+	const newLockContent = fs.readFileSync(lockPath, "utf-8");
 	assert.ok(!newLockContent.includes("stale-id"));
 
 	// An old run shutting down cannot delete a lock owned by a newer run.
-	fs.writeFileSync(statePath, JSON.stringify({ lastRun: { id: "old-id", since: iso(now), startedAt: iso(now) } }));
-	process.env.PI_TAPE_DREAM = "1";
-	try {
-		handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
-		handlers.session_shutdown({ type: "session_shutdown" }, { cwd: agentDir });
-	} finally {
-		delete process.env.PI_TAPE_DREAM;
-	}
-	assert.equal(fs.readFileSync(lock, "utf-8"), newLockContent);
+	writeState({ lastRun: { id: "old-id", since: iso(now), startedAt: iso(now) } });
+	await withDreamRun(() => handlers.session_shutdown({ type: "session_shutdown" }, { cwd: agentDir }));
+	assert.equal(fs.readFileSync(lockPath, "utf-8"), newLockContent);
 });
 
 test("a holder whose mutex was reclaimed during a pause does not replace the lock", async () => {
-	const hour = 60 * 60_000;
-	const now = Date.now() + 16 * hour;
-	const lock = path.join(dreamDir, "lock");
-	const mutex = `${lock}.mutex`;
-	const staleLock = `${process.pid} ${iso(now - 3 * hour)} stale\n`;
-	writeSettings({ enabled: true, minMessages: 0 });
-	fs.writeFileSync(path.join(dreamDir, "state.json"), JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
-	fs.writeFileSync(lock, staleLock);
-	fs.utimesSync(lock, (now - 3 * hour) / 1000, (now - 3 * hour) / 1000);
+	const now = Date.now() + 16 * HOUR;
+	const mutex = `${lockPath}.mutex`;
+	const staleLock = `${process.pid} ${iso(now - 3 * HOUR)} stale\n`;
+	prepareDueLock(now, staleLock);
 	const other = path.join(mutex, `${process.pid}-other`);
 	let reclaimed = false;
 	beforeStat = (file) => {
-		if (file !== lock || reclaimed) return;
+		if (file !== lockPath || reclaimed) return;
 		// Another process reclaims the mutex while this one is paused after the freshness check.
 		for (const name of fs.readdirSync(mutex)) unlink(path.join(mutex, name));
 		fs.writeFileSync(other, "");
@@ -375,24 +354,21 @@ test("a holder whose mutex was reclaimed during a pause does not replace the loc
 	}
 	assert.equal(reclaimed, true);
 	assert.equal(result, "locked");
-	assert.equal(fs.readFileSync(lock, "utf-8"), staleLock);
-	assert.equal(fs.existsSync(`${lock}.${process.pid}.tmp`), false);
+	assert.equal(fs.readFileSync(lockPath, "utf-8"), staleLock);
+	assert.equal(fs.existsSync(`${lockPath}.${process.pid}.tmp`), false);
 	assert.deepEqual(fs.readdirSync(mutex), [`${process.pid}-other`]);
 	unlink(other);
 	fs.rmdirSync(mutex);
 });
 
 test("a second stale mutex reclaimer cannot evict the first winner", async () => {
-	const hour = 60 * 60_000;
-	const now = Date.now() + 18 * hour;
-	const lock = path.join(dreamDir, "lock");
-	const mutex = `${lock}.mutex`;
+	const now = Date.now() + 18 * HOUR;
+	const mutex = `${lockPath}.mutex`;
 	const winner = `${process.pid}-winner`;
 	const stale = path.join(mutex, `${process.pid}-stale`);
 	const staged = `${mutex}.winner`;
-	const winnerLock = `${process.pid} ${iso(now - 3 * hour)} winner\n`;
-	writeSettings({ enabled: true, minMessages: 0 });
-	fs.writeFileSync(path.join(dreamDir, "state.json"), JSON.stringify({ lastAttempt: iso(now - 48 * hour) }));
+	const winnerLock = `${process.pid} ${iso(now - 3 * HOUR)} winner\n`;
+	prepareDueLock(now);
 	fs.mkdirSync(mutex);
 	fs.writeFileSync(stale, "");
 	fs.utimesSync(stale, 1, 1);
@@ -406,8 +382,7 @@ test("a second stale mutex reclaimer cannot evict the first winner", async () =>
 			unlink(stale);
 			fs.rmdirSync(mutex);
 			fs.renameSync(staged, mutex);
-			fs.writeFileSync(lock, winnerLock);
-			fs.utimesSync(lock, (now - 3 * hour) / 1000, (now - 3 * hour) / 1000);
+			writeLock(winnerLock, now - 3 * HOUR);
 			interleaved = true;
 		}
 	};
@@ -420,46 +395,41 @@ test("a second stale mutex reclaimer cannot evict the first winner", async () =>
 	assert.equal(interleaved, true);
 	assert.equal(result, "locked");
 	assert.deepEqual(fs.readdirSync(mutex), [winner]);
-	assert.equal(fs.readFileSync(lock, "utf-8"), winnerLock);
+	assert.equal(fs.readFileSync(lockPath, "utf-8"), winnerLock);
 });
 
-test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));
-
 test("runs go on at once while entries remain, each with its own report, and a failure ends them without moving cursors", async () => {
-	const statePath = path.join(dreamDir, "state.json");
 	const since = Date.parse("2026-05-01T00:00:00Z");
 	const file = writeSession(agentDir, "--runs--", "runs.jsonl", "/w", Array.from({ length: 30 }, (_, i) =>
 		entry(`run-${i}`, since + i + 1, textMessage("user", `${i} ${"x".repeat(10_000)}`))));
 	// The trigger's first run, which holds the lock.
-	const trigger = (id) => fs.writeFileSync(path.join(dreamDir, "lock"), `${process.pid} ${iso(Date.now())} ${id}\n`) ?? fs.rmSync(path.join(dreamDir, "lock.mutex"), { recursive: true, force: true }) ?? fs.writeFileSync(statePath, JSON.stringify({ firstSince: iso(since), lastRun: { id, since: iso(since), startedAt: iso(since + 100), until: iso(since + 100), done: { reports: [], changed: [], suggestions: 0 } } }));
-	const ctx = { cwd: agentDir };
-	const run = async (answer) => {
-		const { lastRun } = JSON.parse(fs.readFileSync(statePath, "utf-8"));
-		process.env.PI_TAPE_DREAM = "1";
-		try {
-			handlers.session_start({ type: "session_start", reason: "startup" }, { mode: "print" });
-			const input = handlers.input({ type: "input", text: "Run the tape dream now.", source: "interactive" }, ctx);
-			handlers.agent_end({ type: "agent_end", messages: [answer] }, ctx);
-			await handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
-			handlers.session_shutdown({ type: "session_shutdown" }, ctx);
-			return { id: lastRun.id, input: input.text };
-		} finally {
-			delete process.env.PI_TAPE_DREAM;
-		}
+	const trigger = (id) => {
+		fs.writeFileSync(lockPath, `${process.pid} ${iso(Date.now())} ${id}\n`);
+		fs.rmSync(`${lockPath}.mutex`, { recursive: true, force: true });
+		writeState({ firstSince: iso(since), lastRun: { id, since: iso(since), startedAt: iso(since + 100), until: iso(since + 100), done: { reports: [], changed: [], suggestions: 0 } } });
 	};
+	const ctx = { cwd: agentDir };
+	const run = (answer) => withDreamRun(async () => {
+		const { lastRun } = readState();
+		const input = handlers.input({ type: "input", text: "Run the tape dream now.", source: "interactive" }, ctx);
+		handlers.agent_end({ type: "agent_end", messages: [answer] }, ctx);
+		await handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
+		handlers.session_shutdown({ type: "session_shutdown" }, ctx);
+		return { id: lastRun.id, input: input.text };
+	});
 	const ok = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "## Changes\nNo changes\n## Suggestions\n- AGENTS.md: one" }] };
 	const taken = (input) => [...input.matchAll(/^### entryId=(run-\d+) /gm)].map((match) => match[1]);
 
 	trigger("runs-1");
 	const spawnedBefore = spawned.length;
 	const first = await run(ok);
-	let state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	let state = readState();
 	assert.equal(spawned.length, spawnedBefore + 1, "the next run starts at once");
 	assert.equal(state.cursors[file], taken(first.input).at(-1));
-	assert.ok(fs.readFileSync(path.join(dreamDir, "lock"), "utf-8").trim().endsWith(state.lastRun.id), "the lock goes to the next run");
+	assert.ok(fs.readFileSync(lockPath, "utf-8").trim().endsWith(state.lastRun.id), "the lock goes to the next run");
 	assert.notEqual(state.lastRun.id, first.id);
 	const second = await run(ok);
-	state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	state = readState();
 	assert.deepEqual([...taken(first.input), ...taken(second.input)], Array.from({ length: 30 }, (_, i) => `run-${i}`));
 	assert.equal(state.cursors[file], "run-29");
 	assert.equal(state.lastRun.text, `Dream: 2 runs · no changes · 2 suggestions · reports: ${path.join(dreamDir, `${first.id}.md`)} to ${second.id}.md`);
@@ -467,10 +437,12 @@ test("runs go on at once while entries remain, each with its own report, and a f
 	// A failed run moves no cursor and ends the runs.
 	trigger("runs-2");
 	const cursors = { [file]: "run-9" };
-	fs.writeFileSync(statePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(statePath, "utf-8")), cursors }));
+	writeState({ ...readState(), cursors });
 	const failed = await run({ role: "assistant", stopReason: "error", errorMessage: "overloaded", content: [] });
-	state = JSON.parse(fs.readFileSync(statePath, "utf-8"));
+	state = readState();
 	assert.deepEqual(state.cursors, cursors);
 	assert.equal(state.lastRun.text, `Dream failed: overloaded · no changes · report: ${path.join(dreamDir, `${failed.id}.md`)}`);
 	assert.match(fs.readFileSync(path.join(dreamDir, `${failed.id}.md`), "utf-8"), /^Dream failed: overloaded\nNo changes\n/);
 });
+
+test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));

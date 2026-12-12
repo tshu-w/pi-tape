@@ -4,12 +4,11 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { createJiti } from "jiti";
 import { buildSessionProjection, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
-import { anchorEntry, makeAgentDir, makeCtx, textMessage } from "./harness.mjs";
-const { executeHistory } = await createJiti(import.meta.url).import("../extensions/history.ts");
+import { anchorEntry, linkBranch, loadExtension, makeAgentDir, makeCtx, messageEntry, textMessage } from "./harness.mjs";
+const { executeHistory } = await loadExtension("history");
 makeAgentDir();
-const entry = (id, text, timestamp = "2026-07-27T00:00:00Z") => ({ type: "message", id, timestamp, message: textMessage("user", text) });
+const entry = (id, text, timestamp = "2026-07-27T00:00:00Z") => messageEntry(id, textMessage("user", text), timestamp);
 const execute = (params, entries = [], excluded = new Set(), signal) => executeHistory(params, signal, makeCtx({ cwd: "/work", branch: entries }), { entryIds: excluded, entries: buildSessionProjection(entries).entries });
 
 test("search uses substring AND/OR, newest-first ordering, and exact output records", async () => {
@@ -25,8 +24,7 @@ test("search uses substring AND/OR, newest-first ordering, and exact output reco
 });
 
 test("context entries are excluded but compactions and legacy anchor summaries remain searchable", async () => {
-	const entries = [entry("raw", "needle"), { type: "compaction", id: "summary", timestamp: "2026-07-27T00:01:00Z", summary: "needle summary", firstKeptEntryId: "raw" }, anchorEntry({ id: "legacy", name: "old", summary: "needle legacy", cwd: "/work", createdAt: "2026-07-27T00:02:00Z" })];
-	entries.forEach((item, index) => { item.parentId = index ? entries[index - 1].id : null; });
+	const entries = linkBranch([entry("raw", "needle"), { type: "compaction", id: "summary", timestamp: "2026-07-27T00:01:00Z", summary: "needle summary", firstKeptEntryId: "raw" }, anchorEntry({ id: "legacy", name: "old", summary: "needle legacy", cwd: "/work", createdAt: "2026-07-27T00:02:00Z" })]);
 	const response = await execute({ action: "search", query: "needle", kinds: ["message", "compaction"] }, entries, new Set(entries.map(item => item.id)));
 	assert.deepEqual(response.details.results.map(item => [item.entryId, item.kind]), [["legacy", "compaction"], ["summary", "compaction"]]);
 });

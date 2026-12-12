@@ -4,31 +4,24 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { anchorMessage, loadTape, makeAgentDir, textMessage } from "./harness.mjs";
+import { appendAnchor as appendAnchorBase, loadTape, makeAgentDir, mockStream, stopReply, textMessage } from "./harness.mjs";
 
 const { prepareCompaction } = await import(new URL("./core/compaction/compaction.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
 const agentDir = makeAgentDir();
 const settings = { enabled: true, reserveTokens: 1000, keepRecentTokens: 1 };
 const oldText = "Old persisted history. ".repeat(2000);
 
-function appendAnchor(session, name) {
-	session.appendMessage(textMessage("user", `Create checkpoint ${name}.`));
-	const toolCallId = `${name}-call`;
-	session.appendMessage({ role: "assistant", content: [{ type: "toolCall", id: toolCallId, name: "tape", arguments: { action: "anchor", name, summary: `Summary of ${name}.` } }], timestamp: Date.now(), stopReason: "toolUse" });
-	return session.appendMessage({ ...anchorMessage({ name, summary: `Summary of ${name}.`, cwd: "/work", createdAt: new Date().toISOString(), keepRecentTokens: 1 }), toolCallId, isError: false });
-}
-function appendReply(session, text) {
-	return session.appendMessage({ ...textMessage("assistant", text), stopReason: "stop" });
-}
+const appendAnchor = (session, name) => appendAnchorBase(session, name, { userText: `Create checkpoint ${name}.` });
+const appendReply = (session, text) => session.appendMessage({ ...textMessage("assistant", text), stopReason: "stop" });
 function context(session, requests = []) {
 	return {
 		cwd: "/work", sessionManager: session, model: {}, hasUI: false, mode: "print",
 		getContextUsage: () => ({ tokens: 20000 }),
 		ui: { notify() {} },
-		modelRegistry: { streamSimple(_model, request, options) {
+		modelRegistry: mockStream((_model, request, options) => {
 			requests.push({ request, options });
-			return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "Native replacement summary." }] }) };
-		} },
+			return stopReply("Native replacement summary.");
+		}),
 	};
 }
 async function visible(handlers, ctx) {

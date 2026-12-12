@@ -1,9 +1,8 @@
 import "./isolated.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createJiti } from "jiti";
-import { makeAgentDir, makeCtx, textMessage, writeSession } from "./harness.mjs";
-const { executeHistory } = await createJiti(import.meta.url).import("../extensions/history.ts");
+import { EMPTY_EXCLUSIONS, loadExtension, makeAgentDir, makeCtx, textMessage, writeSession } from "./harness.mjs";
+const { executeHistory } = await loadExtension("history");
 const agentDir = makeAgentDir();
 const cwd = "/tmp/pi-tape-around-project";
 let previous = null;
@@ -26,7 +25,7 @@ const last = user("last", "last marker");
 const branch = [first, completed, tools, result, aborted, thinking, target, after, last];
 const sibling = entry("sibling", textMessage("user", "sibling marker"), target.id);
 const ctx = makeCtx({ cwd, branch, entries: [...branch, sibling] });
-const view = params => executeHistory({ action: "view", ...params }, undefined, ctx, { entryIds: new Set(), entries: [] });
+const view = params => executeHistory({ action: "view", ...params }, undefined, ctx, EMPTY_EXCLUSIONS);
 
 test("around filters before counting and returns chronological preview records", async () => {
 	const response = await view({ entryId: target.id, around: 2 });
@@ -51,7 +50,7 @@ test("around returns previews independently of entry line pagination", async () 
 test("around=0 matches plain entry view and hides thinking", async () => {
 	assert.deepEqual(await view({ entryId: target.id, around: 0 }), await view({ entryId: target.id }));
 	const mixed = entry("mixed", { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "hidden" }, { type: "text", text: "visible" }] });
-	const response = await executeHistory({ action: "view", entryId: mixed.id }, undefined, makeCtx({ cwd, branch: [mixed] }), { entryIds: new Set(), entries: [] });
+	const response = await executeHistory({ action: "view", entryId: mixed.id }, undefined, makeCtx({ cwd, branch: [mixed] }), EMPTY_EXCLUSIONS);
 	assert.ok(response.content[0].text.endsWith("\nvisible"));
 	assert.doesNotMatch(response.content[0].text, /hidden/);
 });

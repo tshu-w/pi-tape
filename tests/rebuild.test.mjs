@@ -5,19 +5,11 @@ import * as fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
 import { createExtensionRuntime, ExtensionRunner } from "@earendil-works/pi-coding-agent";
-import { anchorMessage, loadTape, makeAgentDir, textMessage } from "./harness.mjs";
+import { anchorMessage, linkBranch, loadLegacyHandler, makeAgentDir, messageEntry, textMessage } from "./harness.mjs";
 
 const agentDir = makeAgentDir();
-const { createJiti } = await import("jiti");
-const { legacyContext } = await createJiti(import.meta.url).import("../extensions/legacy.ts");
-const handlers = { context_with_system(event, ctx) { const messages = legacyContext(event.messages, ctx.sessionManager.getBranch()); return messages === event.messages ? undefined : { messages }; } };
-const entriesForMessages = (messages) => messages.map((message, index) => ({
-	type: "message",
-	id: `message-${index}`,
-	parentId: index > 0 ? `message-${index - 1}` : null,
-	timestamp: new Date(message.timestamp ?? Date.now()).toISOString(),
-	message,
-}));
+const handlers = await loadLegacyHandler();
+const entriesForMessages = (messages) => linkBranch(messages.map((message, index) => messageEntry(`message-${index}`, message, new Date(message.timestamp ?? Date.now()).toISOString())));
 const rebuild = (messages, branch = entriesForMessages(messages)) => handlers.context_with_system(
 	{ type: "context_with_system", messages },
 	{ sessionManager: { getBranch: () => branch } },

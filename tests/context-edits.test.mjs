@@ -2,13 +2,12 @@ import "./isolated.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { anchorMessage, loadTape, loadTapeModule, makeAgentDir, textMessage } from "./harness.mjs";
+import { anchorMessage, appendAnchor, loadExtension, loadLegacyHandler, loadTape, makeAgentDir, textMessage } from "./harness.mjs";
 
 makeAgentDir();
-const { prepareProjectedAnchorCompaction } = await loadTapeModule();
-const { createJiti } = await import("jiti");
-const { legacyContext } = await createJiti(import.meta.url).import("../extensions/legacy.ts");
-async function loadLegacy() { return { handlers: { context_with_system(event, ctx) { const messages = legacyContext(event.messages, ctx.sessionManager.getBranch()); return messages === event.messages ? undefined : { messages }; } } }; }
+const { prepareProjectedAnchorCompaction } = await loadExtension("index");
+const legacyHandler = await loadLegacyHandler();
+const legacyRebuild = (session, messages = session.buildSessionContext().messages) => legacyHandler.context_with_system({ messages }, { sessionManager: session });
 const settings = { enabled: true, reserveTokens: 1000, keepRecentTokens: 1 };
 const fileOps = { read: new Set(), written: new Set(), edited: new Set() };
 
@@ -16,16 +15,7 @@ function fixture() {
 	const session = SessionManager.inMemory("/work");
 	session.appendMessage(textMessage("user", "Old history. ".repeat(1000)));
 	session.appendMessage(textMessage("user", "Recent history."));
-	session.appendMessage({
-		role: "assistant",
-		content: [{ type: "toolCall", id: "anchor-call", name: "tape", arguments: { action: "anchor" } }],
-		timestamp: Date.now(),
-	});
-	const anchorId = session.appendMessage({
-		...anchorMessage({ name: "checkpoint", summary: "Checkpoint summary.", cwd: "/work", createdAt: "2026-09-21T00:00:00Z", keepRecentTokens: 1 }),
-		toolCallId: "anchor-call",
-		isError: false,
-	});
+	const anchorId = appendAnchor(session, "checkpoint", { summary: "Checkpoint summary.", createdAt: "2026-09-21T00:00:00Z", toolCallId: "anchor-call" });
 	const editedId = session.appendMessage(textMessage("user", "Original content must not return."));
 	const keptId = session.appendMessage(textMessage("user", "Latest input. ".repeat(100)));
 	return { session, anchorId, editedId, keptId };
@@ -46,7 +36,7 @@ for (const replacement of [null, { content: "Corrected content." }]) {
 	});
 }
 
-test("an omitted latest anchor restores the previous visible anchor for context and compaction", async () => {
+test("an omitted latest anchor restores the previous visible anchor for context and compaction", () => {
 	const { session } = fixture();
 	const omittedAnchorId = session.appendMessage(anchorMessage({
 		name: "omitted-checkpoint", summary: "Omitted checkpoint.", cwd: "/work",
@@ -56,14 +46,13 @@ test("an omitted latest anchor restores the previous visible anchor for context 
 	const preparation = prepareProjectedAnchorCompaction(session.getBranch(), settings, 1000, fileOps);
 	assert.ok(preparation);
 	assert.match(preparation.messagesToSummarize[0].content, /summary — checkpoint/);
-	const { handlers } = await loadLegacy();
-	const result = await handlers.context_with_system({ messages: session.buildSessionContext().messages }, { sessionManager: session });
+	const result = legacyRebuild(session);
 	assert.ok(result);
 	assert.match(result.messages[0].content, /summary — checkpoint/);
 	assert.doesNotMatch(JSON.stringify(result.messages), /Omitted checkpoint/);
 });
 
-test("a newer native compaction supersedes an older anchor retained in its projection", async () => {
+test("a newer native compaction supersedes an older anchor retained in its projection", () => {
 	const { session, anchorId } = fixture();
 	session.appendMessage({ role: "system", content: "System checkpoint.", timestamp: Date.now() });
 	const compactId = session.appendCompaction("Native summary.", session.getBranch()[0].id, 1000);
@@ -72,8 +61,7 @@ test("a newer native compaction supersedes an older anchor retained in its proje
 	assert.equal(projection.entries[0].messages.length, 2);
 	assert.ok(projection.entries.some(({ sourceEntry, messages }) => sourceEntry.id === anchorId && messages.length > 0));
 	assert.equal(prepareProjectedAnchorCompaction(session.getBranch(), settings, 1000, fileOps), undefined);
-	const { handlers } = await loadLegacy();
-	assert.equal(await handlers.context_with_system({ messages: projection.messages }, { sessionManager: session }), undefined);
+	assert.equal(legacyRebuild(session, projection.messages), undefined);
 
 	const omittedAnchorId = session.appendMessage(anchorMessage({
 		name: "omitted-after-compact", summary: "Omitted checkpoint.", cwd: "/work",
@@ -81,7 +69,7 @@ test("a newer native compaction supersedes an older anchor retained in its proje
 	}));
 	session.appendContextEdit(omittedAnchorId, null);
 	assert.equal(prepareProjectedAnchorCompaction(session.getBranch(), settings, 1000, fileOps), undefined);
-	assert.equal(await handlers.context_with_system({ messages: session.buildSessionContext().messages }, { sessionManager: session }), undefined);
+	assert.equal(legacyRebuild(session), undefined);
 });
 
 test("a new anchor after a multi-message checkpoint preserves the retained source ID", () => {
@@ -89,11 +77,7 @@ test("a new anchor after a multi-message checkpoint preserves the retained sourc
 	session.appendMessage({ role: "system", content: "System checkpoint.", timestamp: Date.now() });
 	session.appendCompaction("Native summary.", session.getBranch()[0].id, 1000);
 	assert.equal(session.buildSessionProjection().entries[0].messages.length, 2);
-	session.appendMessage({ role: "assistant", content: [{ type: "toolCall", id: "new-call", name: "tape", arguments: { action: "anchor" } }], timestamp: Date.now() });
-	session.appendMessage({
-		...anchorMessage({ name: "new-checkpoint", summary: "New checkpoint.", cwd: "/work", createdAt: "2026-09-22T00:00:00Z", keepRecentTokens: 1 }),
-		toolCallId: "new-call", isError: false,
-	});
+	appendAnchor(session, "new-checkpoint", { summary: "New checkpoint.", createdAt: "2026-09-22T00:00:00Z", toolCallId: "new-call" });
 	const keptId = session.appendMessage(textMessage("user", "Keep this input."));
 	const branch = session.getBranch();
 	const original = structuredClone(branch);
@@ -156,10 +140,9 @@ test("search excludes only records whose searchable body remains in the effectiv
 	assert.deepEqual(session.getBranch(), before);
 });
 
-test("an omitted only anchor does not supply a compaction boundary", async () => {
+test("an omitted only anchor does not supply a compaction boundary", () => {
 	const { session, anchorId } = fixture();
 	session.appendContextEdit(anchorId, null);
 	assert.equal(prepareProjectedAnchorCompaction(session.getBranch(), settings, 1000, fileOps), undefined);
-	const { handlers } = await loadLegacy();
-	assert.equal(await handlers.context_with_system({ messages: session.buildSessionContext().messages }, { sessionManager: session }), undefined);
+	assert.equal(legacyRebuild(session), undefined);
 });

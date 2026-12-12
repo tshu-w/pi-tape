@@ -3,14 +3,13 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import test from "node:test";
-import { createJiti } from "jiti";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { collapseSystemMessages } from "@earendil-works/pi-ai/utils/transcript";
-import { loadTapeModule, makeAgentDir, textMessage } from "./harness.mjs";
+import { loadExtension, loadTape, makeAgentDir, mockStream, stopReply, textMessage } from "./harness.mjs";
 
 const agentDir = makeAgentDir();
 const index = path.join(agentDir, "tape", "memory", "MEMORY.md");
-const { createMemory } = await createJiti(import.meta.url).import("../extensions/memory.ts");
+const { createMemory } = await loadExtension("memory");
 const setIndex = (content) => {
 	fs.mkdirSync(path.dirname(index), { recursive: true });
 	fs.writeFileSync(index, content);
@@ -124,23 +123,17 @@ test("memory replay does not serialize a transient tail after the projected mess
 test("compaction reusing a context snapshot preserves transient prefix order and draft order", async () => {
 	setIndex("- initial\n");
 	const manager = SessionManager.inMemory("/work");
-	const tools = {};
-	const handlers = {};
-	(await loadTapeModule()).default({
-		registerTool: (tool) => { tools[tool.name] = tool; },
-		on: (event, handler) => { handlers[event] = handler; },
-		getThinkingLevel: () => "off",
-		getSettings: () => ({ compaction: { keepRecentTokens: 1 }, retry: { enabled: false } }),
-		registerEntryRenderer() {},
-		appendEntry: (type, data) => manager.appendCustomEntry(type, data),
-	});
+	const { tools, handlers } = await loadTape(
+		{ compaction: { keepRecentTokens: 1 }, retry: { enabled: false } },
+		{ appendEntry: (type, data) => manager.appendCustomEntry(type, data) },
+	);
 	let captured;
 	const ctx = {
 		cwd: "/work", sessionManager: manager, hasUI: false, mode: "print",
 		model: { compat: { supportsMidConvoSystemMessages: true } },
 		getContextUsage: () => ({ tokens: 1000 }),
 		ui: { notify() {} },
-		modelRegistry: { streamSimple(_model, context) { captured = context; return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "Summary" }] }) }; } },
+		modelRegistry: mockStream((_model, context) => { captured = context; return stopReply("Summary"); }),
 	};
 	const startEvent = { systemPromptOptions: { sections: {} } };
 	handlers.before_agent_start(startEvent, ctx);

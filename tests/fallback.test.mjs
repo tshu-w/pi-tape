@@ -2,7 +2,7 @@ import "./isolated.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { loadTape, makeAgentDir, textMessage } from "./harness.mjs";
+import { loadTape, makeAgentDir, mockStream, textMessage } from "./harness.mjs";
 
 makeAgentDir();
 
@@ -19,10 +19,7 @@ async function fixture(response = new Error("Provider failed")) {
 		getContextUsage: () => ({ tokens: 1000 }), isIdle: () => true, hasPendingMessages: () => false,
 		ui: { notify(message) { warnings.push(message); } },
 		compact(options) { calls.push(options); },
-		modelRegistry: { streamSimple(_model, _context, options) {
-			requests.push(options);
-			return { result: async () => { if (response instanceof Error) throw response; return response; } };
-		} },
+		modelRegistry: mockStream((_model, _context, options) => { requests.push(options); return response; }),
 	};
 	const nativeEvent = (reason = "manual") => ({
 		reason, signal: controller.signal, branchEntries: session.getBranch(),

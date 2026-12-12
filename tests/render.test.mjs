@@ -4,15 +4,20 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { keyText } from "@earendil-works/pi-coding-agent";
-import { loadTape, makeCtx, textMessage } from "./harness.mjs";
+import { loadTape, makeCtx, messageEntry, plainTheme, textMessage } from "./harness.mjs";
 
 const { tools } = await loadTape();
 const context = args => ({ args, isError: false });
-const plainTheme = { bold: text => text, fg: (_color, text) => text };
 const output = (result, args, expanded = false, theme = plainTheme, width = 1000) => tools.tape.renderResult(result, { expanded, isPartial: false }, theme, context(args)).render(width).map(line => line.trimEnd()).join("\n");
+const renderStyled = (result, args, expanded = false, ctxExtra = {}) => {
+	const styles = [];
+	const theme = { fg: (color, text) => { styles.push([color, text]); return text; } };
+	const rendered = tools.tape.renderResult(result, { expanded, isPartial: false }, theme, { ...context(args), ...ctxExtra }).render(1000).map(line => line.trimEnd()).join("\n");
+	return { rendered, styles };
+};
 const records = (count, sessionFile = false) => Array.from({ length: count }, (_, i) => `id${i + 1}  user  2026-08-01 00:00\n  result ${i + 1}${sessionFile ? `\n  sessionFile: /tmp/session-${i + 1}.jsonl` : ""}`);
 const listResult = (rows, total = rows.length, extra = "") => ({ content: [{ type: "text", text: rows.join("\n\n") + extra }], details: { results: rows.map((_, i) => ({ entryId: `id${i + 1}` })), total, offset: 0 } });
-const entry = (id, body, parentId = null) => ({ type: "message", id, parentId, timestamp: "2026-08-01T00:00:00Z", message: textMessage("user", body) });
+const entry = (id, body, parentId = null) => messageEntry(id, textMessage("user", body), "2026-08-01T00:00:00Z", parentId);
 const view = (e, extra = {}) => tools.tape.execute("view", { action: "view", entryId: e.id, ...extra }, undefined, undefined, makeCtx({ cwd: "/work", branch: [e] }));
 
 test("tool calls retain every argument, style only the name bold, and add a ready newline", () => {
@@ -99,10 +104,9 @@ test("compact and successful empty results are rendered unchanged; errors use er
 	for (const text of ["Compacting the context after this turn.", "No matching entries."]) {
 		assert.equal(output({ content: [{ type: "text", text }], details: {} }, { action: "compact" }), text);
 	}
-	const styles = [];
 	const result = { content: [{ type: "text", text: "Nothing to compact." }], details: {} };
-	const component = tools.tape.renderResult(result, { expanded: false }, { fg: (color, text) => { styles.push([color, text]); return text; } }, { ...context({ action: "compact" }), isError: true });
-	assert.equal(component.render(1000).map(line => line.trimEnd()).join("\n"), "Nothing to compact.");
+	const { rendered, styles } = renderStyled(result, { action: "compact" }, false, { isError: true });
+	assert.equal(rendered, "Nothing to compact.");
 	assert.deepEqual(styles, [["error", "Nothing to compact."]]);
 });
 
@@ -113,9 +117,7 @@ test("historical marker text stays body text while generated pagination stays vi
 			const args = { action: "view", entryId: e.id, limit };
 			const response = await view(e, { limit });
 			for (const expanded of [false, true]) {
-				const styles = [];
-				const theme = { fg: (color, text) => { styles.push([color, text]); return text; } };
-				const rendered = output(response, args, expanded, theme);
+				const { rendered, styles } = renderStyled(response, args, expanded);
 				assert.ok(styles.some(([color, text]) => color === "toolOutput" && text.includes(marker)));
 				assert.equal(styles.some(([color, text]) => color !== "toolOutput" && text.includes(marker)), false);
 				if (!expanded) assert.doesNotMatch(rendered, /historical 99|historical 16/);
@@ -133,9 +135,7 @@ test("automatic entry truncation highlights only its generated notice", async ()
 	const response = await view(e);
 	assert.equal(response.details.truncation.truncatedBy, "bytes");
 	for (const expanded of [false, true]) {
-		const styles = [];
-		const theme = { fg: (color, text) => { styles.push([color, text]); return text; } };
-		const rendered = output(response, { action: "view", entryId: e.id }, expanded, theme);
+		const { rendered, styles } = renderStyled(response, { action: "view", entryId: e.id }, expanded);
 		assert.ok(rendered.includes(`Use offset=${response.details.shownLines + 1}`));
 		assert.ok(styles.some(([color, text]) => color === "warning" && text.includes("Use offset=")));
 		assert.equal(styles.some(([color, text]) => color !== "toolOutput" && text.includes("[Showing example]")), false);
@@ -148,9 +148,7 @@ test("only the long-line warning is highlighted, not the page-file continuation"
 	const response = await view(e, { limit: 1 });
 	try {
 		for (const expanded of [false, true]) {
-			const styles = [];
-			const theme = { fg: (color, text) => { styles.push([color, text]); return text; } };
-			const rendered = output(response, args, expanded, theme);
+			const { rendered, styles } = renderStyled(response, args, expanded);
 			assert.ok(rendered.includes(response.details.fullOutputPath));
 			assert.match(rendered, /Read the full page file before continuing/);
 			assert.match(rendered, /Use offset=2 to continue/);
@@ -171,9 +169,7 @@ test("integrated search excludes current context and keeps historical previews a
 	assert.equal(response.details.total, 8);
 	assert.equal(response.details.results.some(item => item.entryId === live.id), false);
 	for (const expanded of [false, true]) {
-		const styles = [];
-		const theme = { fg: (color, text) => { styles.push([color, text]); return text; } };
-		const rendered = output(response, args, expanded, theme);
+		const { rendered, styles } = renderStyled(response, args, expanded);
 		assert.match(rendered, /Use offset=6 to continue/);
 		assert.ok(styles.some(([color, text]) => color === "dim" && text.includes("Use offset=6")));
 		assert.equal(styles.some(([color, text]) => color !== "toolOutput" && text.includes("[Showing example]")), false);
