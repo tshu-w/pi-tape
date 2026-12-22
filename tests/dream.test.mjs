@@ -8,6 +8,8 @@ import test from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { loadExtension, loadTape, makeAgentDir, messageEntry, plainTheme, textMessage, writeSession } from "./harness.mjs";
 
+const [major, minor] = (await import("@earendil-works/pi-coding-agent")).VERSION.split(".").map(Number);
+const newPi = major > 1 || (major === 1 && minor >= 11);
 const agentDir = makeAgentDir();
 const spawned = [];
 childProcess.spawn = (command, args, options) => {
@@ -96,7 +98,8 @@ test("a dream run edits only memory files and the next startup shows its diff on
 
 	await withDreamRun(async () => {
 		assert.equal(await call("edit", { path: "tape/memory/MEMORY.md" }), undefined);
-		assert.equal(await call("edit", { path: `@${index}` }), undefined);
+		// A leading `@` is part of the path from Pi 1.11.0, as Pi's tools take it.
+		assert.equal((await call("edit", { path: `@${index}` }))?.block, newPi || undefined);
 		assert.equal(await call("edit", { path: "tape/memory/my\u00A0note.md" }), undefined);
 		assert.equal(await call("edit", { path: path.join(memory, "kept.md") }), undefined);
 		assert.equal(await call("write", { path: path.join(memory, "topic.md") }), undefined);

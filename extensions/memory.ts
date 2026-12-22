@@ -1,9 +1,9 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import {
 	buildSessionProjection, createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition,
-	formatSize, getAgentDir, keyText,
+	formatSize, getAgentDir, getPackageDir, keyText,
 	type BeforeAgentStartEvent, type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext,
 	type SessionEntry, type SessionProjection, type ToolResultEvent, type ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
@@ -17,7 +17,9 @@ const INSTRUCTIONS = "Memory from past sessions: what you learned and should kno
 type Snapshot = { boundary: string | null; kind: "base"; section: string; timestamp: number } | { boundary: string | null; kind: "update"; role: "system" | "user"; section: string; timestamp: number };
 
 export const memoryDir = () => path.join(getAgentDir(), "tape", "memory");
-export const normalizePath = (cwd: string, raw: string) => path.resolve(cwd, raw.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "").replace(/^~(?=$|\/)/, os.homedir()));
+/** The file `write` and `edit` take a path to, as Pi itself resolves it (dist/core/tools/path-utils.js). */
+const { resolveToCwd } = createRequire(import.meta.url)(path.join(getPackageDir(), "dist/core/tools/path-utils.js")) as { resolveToCwd(filePath: string, cwd: string): string };
+export const normalizePath = (cwd: string, raw: string) => resolveToCwd(raw, cwd);
 export function memoryFiles(dir = memoryDir()): string[] {
 	try { return (fs.readdirSync(dir, { recursive: true, withFileTypes: true }) as fs.Dirent[]).filter(d => d.isFile()).map(d => path.relative(dir, path.join(d.parentPath, d.name)).split(path.sep).join("/")).sort(); }
 	catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }

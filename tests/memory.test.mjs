@@ -7,6 +7,9 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { collapseSystemMessages } from "@earendil-works/pi-ai/utils/transcript";
 import { loadExtension, loadTape, makeAgentDir, mockStream, stopReply, textMessage } from "./harness.mjs";
 
+const [major, minor] = (await import("@earendil-works/pi-coding-agent")).VERSION.split(".").map(Number);
+// Pi 1.11.0 and later take a path as written.
+const newPi = major > 1 || (major === 1 && minor >= 11);
 const agentDir = makeAgentDir();
 const index = path.join(agentDir, "tape", "memory", "MEMORY.md");
 const { createMemory } = await loadExtension("memory");
@@ -237,7 +240,9 @@ test("successful writes and edits at 90% of either cap append the exact notice",
 	assert.equal(result("write"), undefined);
 	setIndex(Array.from({ length: 90 }, () => "fact").join("\n"));
 	assert.equal(result("edit").content[0].text, "ok\n\n[MEMORY.md is at 90/100 lines, 0.4KB/10KB. Tidy it: move details to other files.]");
-	assert.equal(result("edit", `@${index}`).content[0].text, "ok\n\n[MEMORY.md is at 90/100 lines, 0.4KB/10KB. Tidy it: move details to other files.]");
+	// As Pi takes the path: before 1.11.0 without a leading `@` and with plain spaces.
+	const shown = "ok\n\n[MEMORY.md is at 90/100 lines, 0.4KB/10KB. Tidy it: move details to other files.]";
+	assert.equal(result("edit", `@${index}`)?.content[0].text, newPi ? undefined : shown);
 	assert.equal(result("write", index, true), undefined);
 	setIndex("x".repeat(9216));
 	assert.match(result("write").content[0].text, /^ok\n\n\[MEMORY.md is at 1\/100 lines, 9\.0KB\/10KB/);
