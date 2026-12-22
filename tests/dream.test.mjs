@@ -101,6 +101,12 @@ test("a dream run edits only memory files and the next startup shows its diff on
 		// A leading `@` is part of the path from Pi 1.11.0, as Pi's tools take it.
 		assert.equal((await call("edit", { path: `@${index}` }))?.block, newPi || undefined);
 		assert.equal(await call("edit", { path: "tape/memory/my\u00A0note.md" }), undefined);
+		// From Pi 1.11 edit takes an existing file by another spelling of its name; that file is backed up.
+		if (newPi) {
+			fs.writeFileSync(path.join(memory, "today’s notes.md"), "- notes\n");
+			assert.equal(await call("edit", { path: "tape/memory/today's notes.md" }), undefined);
+			assert.equal(fs.readFileSync(path.join(dreamDir, readState().lastRun.id, "today’s notes.md"), "utf-8"), "- notes\n");
+		}
 		assert.equal(await call("edit", { path: path.join(memory, "kept.md") }), undefined);
 		assert.equal(await call("write", { path: path.join(memory, "topic.md") }), undefined);
 		fs.symlinkSync(path.join(agentDir, "outside.md"), path.join(memory, "outside-link.md"));

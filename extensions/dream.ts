@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { isSubpath } from "./history.js";
-import { memoryDir, memoryFiles, normalizePath } from "./memory.js";
+import { editPath, memoryDir, memoryFiles, normalizePath } from "./memory.js";
 
 export const DREAM_ENV = "PI_TAPE_DREAM";
 const ENTRY_TYPE = "tape-dream", HOUR_MS = 3_600_000, LOCK_STALE_MS = 2 * HOUR_MS, MUTEX_STALE_MS = 10_000;
@@ -381,7 +381,7 @@ export const dreamHooks = {
 		if (!["read", "write", "edit", "tape"].includes(event.toolName)) return { block: true, reason: "A dream run may only use read, write, edit, and tape." };
 		if (event.toolName !== "edit" && event.toolName !== "write") return undefined;
 		if (!activeRun) return { block: true, reason: "No active dream run; memory edits cannot be backed up." };
-		const target = realTarget(normalizePath(ctx.cwd, String(event.input?.path ?? ""))), root = realTarget(memoryDir());
+		const target = realTarget((event.toolName === "edit" ? editPath : normalizePath)(ctx.cwd, String(event.input?.path ?? ""))), root = realTarget(memoryDir());
 		if (!isSubpath(root, target)) return { block: true, reason: `A dream run may only edit files in ${memoryDir()}.` };
 		const label = path.relative(root, target).split(path.sep).join("/");
 		if (!activeRun.originals.has(target)) {

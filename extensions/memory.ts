@@ -17,9 +17,17 @@ const INSTRUCTIONS = "Memory from past sessions: what you learned and should kno
 type Snapshot = { boundary: string | null; kind: "base"; section: string; timestamp: number } | { boundary: string | null; kind: "update"; role: "system" | "user"; section: string; timestamp: number };
 
 export const memoryDir = () => path.join(getAgentDir(), "tape", "memory");
-/** The file `write` and `edit` take a path to, as Pi itself resolves it (dist/core/tools/path-utils.js). */
-const { resolveToCwd } = createRequire(import.meta.url)(path.join(getPackageDir(), "dist/core/tools/path-utils.js")) as { resolveToCwd(filePath: string, cwd: string): string };
-export const normalizePath = (cwd: string, raw: string) => resolveToCwd(raw, cwd);
+// Pi's own path resolution (dist/core/tools/path-utils.js); from 1.11.0 with the spellings `edit` tries in turn.
+const pathUtils = createRequire(import.meta.url)(path.join(getPackageDir(), "dist/core/tools/path-utils.js")) as {
+	resolveToCwd(filePath: string, cwd: string): string; readCandidates?(filePath: string, cwd: string): { absolutePath: string }[];
+};
+/** The file `write` takes a path to, as Pi resolves it. */
+export const normalizePath = (cwd: string, raw: string) => pathUtils.resolveToCwd(raw, cwd);
+/** The file `edit` takes a path to: the first of Pi's spellings that names an entry, else the path as written. */
+export function editPath(cwd: string, raw: string) {
+	const candidates = pathUtils.readCandidates?.(raw, cwd) ?? [];
+	return candidates.find(c => { try { fs.lstatSync(c.absolutePath); return true; } catch { return false; } })?.absolutePath ?? normalizePath(cwd, raw);
+}
 export function memoryFiles(dir = memoryDir()): string[] {
 	try { return (fs.readdirSync(dir, { recursive: true, withFileTypes: true }) as fs.Dirent[]).filter(d => d.isFile()).map(d => path.relative(dir, path.join(d.parentPath, d.name)).split(path.sep).join("/")).sort(); }
 	catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
@@ -147,7 +155,7 @@ export function createMemory(pi: ExtensionAPI) {
 		},
 		toolResult(event: ToolResultEvent, ctx: ExtensionContext): ToolResultEventResult | undefined {
 			if (event.isError || (event.toolName !== "write" && event.toolName !== "edit") || typeof event.input?.path !== "string") return;
-			try { if (fs.realpathSync(normalizePath(ctx.cwd, event.input.path)) !== fs.realpathSync(indexPath())) return; } catch { return; }
+			try { if (fs.realpathSync((event.toolName === "edit" ? editPath : normalizePath)(ctx.cwd, event.input.path)) !== fs.realpathSync(indexPath())) return; } catch { return; }
 			const notice = nearLimit();
 			return notice ? { content: appendNotice(event.content, notice) } : undefined;
 		},
