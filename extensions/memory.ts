@@ -26,7 +26,8 @@ export const normalizePath = (cwd: string, raw: string) => pathUtils.resolveToCw
 /** The file `edit` takes a path to: the first of Pi's spellings that names an entry, else the path as written. */
 export function editPath(cwd: string, raw: string) {
 	const candidates = pathUtils.readCandidates?.(raw, cwd) ?? [];
-	return candidates.find(c => { try { fs.lstatSync(c.absolutePath); return true; } catch { return false; } })?.absolutePath ?? normalizePath(cwd, raw);
+	// As Pi's lookup: an entry, or an error other than absence, ends it there.
+	return candidates.find(c => { try { fs.lstatSync(c.absolutePath); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== "ENOENT"; } })?.absolutePath ?? normalizePath(cwd, raw);
 }
 export function memoryFiles(dir = memoryDir()): string[] {
 	try { return (fs.readdirSync(dir, { recursive: true, withFileTypes: true }) as fs.Dirent[]).filter(d => d.isFile()).map(d => path.relative(dir, path.join(d.parentPath, d.name)).split(path.sep).join("/")).sort(); }
