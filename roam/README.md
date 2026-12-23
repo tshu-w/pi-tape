@@ -12,4 +12,4 @@ How this differs from pi-tape in Pi:
 
 - A conversation keeps the `MEMORY.md` it first showed until its context starts over (a compaction or handoff): a change made elsewhere, by another conversation, session, or Pi, shows in a new conversation. Its own `memory` tool calls show the change in their results.
 - Dream reviews only the session that triggered it, never other sessions; each session is reviewed while it is in use.
-- `pi-tape.dream.model` is not used: a run uses the model of the session's main conversation.
+- A run uses the session's default model, or `pi-tape.dream.model` (`<provider>/<model>`) when exactly one model provider of the session, named by its name (`claude-code` for Claude Code) or its type, offers that model; a value that matches none or several is reported, and the run uses the session's model. With it set, Dream waits for a run's end, not the worker's start, to choose.

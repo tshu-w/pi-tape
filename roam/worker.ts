@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { type Context, contribute, defineFacet, reportError, until } from "@earendil-works/pi-roam/v1";
 import { conversationId } from "@earendil-works/pi-roam/v1/harness";
 import { type ConversationId, defineExtension, GenerationTask, hook, section, WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
-import { HarnessPlugins, SessionHarness, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
+import { HarnessPlugins, HeldThings, SessionHarness, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
 import { agentDir as piAgentDir } from "../core/agent-dir.ts";
 import { memoryFiles, readIndex } from "../core/memory.ts";
 import { roamDream } from "./dream.ts";
@@ -25,14 +25,29 @@ export default defineFacet((host) => {
 		const runtime = self.registry(WorkerRuntime);
 		const harness = self.registry(SessionHarness);
 		const settings = self.registry(SessionSettings);
-		const dream = roamDream(agentDir, runtime.value.session, (context) => mainOf(context));
+		const heldThings = self.registry(HeldThings);
+		const dream = roamDream(agentDir, runtime.value.session, async (context) => {
+			const known = await until(settings, (s) => s?.known === true, context);
+			if (known?.known !== true) throw new Error("memory: the session ended");
+			// Each held model provider's name and type, as its own state says (`ModelProviderInfo`).
+			const providers: { id: string; name: string; type: string }[] = [];
+			for (const list of heldThings.value?.things.values() ?? []) {
+				for (const held of list) {
+					const info = (held.ref as { info?: { value?: { providerName?: unknown; providerType?: unknown } } }).info?.value;
+					if (typeof info?.providerType === "string" && typeof info.providerName === "string" && !providers.some((p) => p.id === held.thing))
+						providers.push({ id: String(held.thing), name: info.providerName, type: info.providerType });
+				}
+			}
+			return { main: conversationId(known.main), model: known.model, providers };
+		});
 		let live: Context | undefined;
 		let chain: Promise<unknown> = Promise.resolve();
 		/** `work` after the work before it, outside the hook that asked for it. */
 		const later = (work: (context: Context) => Promise<unknown>) => {
 			const context = live;
 			if (context === undefined) return;
-			chain = chain.then(() => work(context)).catch((error) => reportError("memory", error));
+			// The harness gone (the worker stops): the work has nothing to do.
+			chain = chain.then(() => (harness.value === undefined ? undefined : work(context))).catch((error) => reportError("memory", error));
 		};
 		const durable = () => harness.value!.durable;
 		const isDream = async (id: ConversationId, context: Context) =>
@@ -72,12 +87,6 @@ export default defineFacet((host) => {
 				}),
 			],
 		});
-		/** The session's main conversation. */
-		const mainOf = async (context: Context) => {
-			const known = await until(settings, (s) => s?.known === true, context);
-			if (known?.known !== true) throw new Error("memory: the session ended");
-			return conversationId(known.main);
-		};
 		self.contribute(HarnessPlugins, [ext]);
 		self.onLive(async (context) => {
 			live = context;

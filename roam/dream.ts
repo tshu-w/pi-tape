@@ -24,7 +24,18 @@ type SessionState = { lastAttempt?: string; lastSuccess?: string; firstSince?: s
 type RoamState = { sessions: Record<string, SessionState> };
 
 /** Dream for one session's worker, its files under `agentDir()`. */
-export function roamDream(agentDir: () => string, session: string, mainOf: (context: Context) => Promise<ConversationId>) {
+/** The session's main conversation and default model (`SessionSettings`). */
+export type SessionChoices = {
+	readonly main: ConversationId;
+	readonly model: { readonly provider: string; readonly model: string; readonly thinking: string } | null;
+	/** The model providers held: each one's id (what `Models` names it), its name ("Claude Code"), and its type. */
+	readonly providers: readonly { readonly id: string; readonly name: string; readonly type: string }[];
+};
+type Choice = { model: { provider: string; modelId: string }; thinkingLevel?: string };
+const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+
+export function roamDream(agentDir: () => string, session: string, sessionOf: (context: Context) => Promise<SessionChoices>) {
+	const mainOf = async (context: Context) => (await sessionOf(context)).main;
 	const dir = (...p: string[]) => path.join(agentDir(), "tape", "dream-roam", ...p);
 	const reportPath = (id: string) => dir(`${id}.md`);
 	const lock = dreamStore(() => path.join(agentDir(), "tape", "dream"));
@@ -97,9 +108,34 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 	let lastCheck = Number.NEGATIVE_INFINITY;
 	/** Set when a run found no model: the next check skips the hourly throttle once. */
 	let retrySoon = false;
+	/** The `pi-tape.dream.model` value last reported as matching no single provider. */
+	let reported: string | undefined;
+
 	/**
-	 * Starts a Dream run when this session is due and holds enough new inputs; what it did. With `models` (a hook's),
-	 * a main model they lack starts nothing.
+	 * The model a run takes: `pi-tape.dream.model` (`<provider>/<model>`) where exactly one model provider held, by its
+	 * id, its type, or its name (`Claude Code` as `claude-code`), offers that model; else the session's default model,
+	 * else the main conversation's.
+	 */
+	async function chooseModel(durable: Harness, setting: string | undefined, models: Models, context: Context): Promise<Choice | undefined> {
+		if (setting !== undefined) {
+			const at = setting.indexOf("/"), provider = setting.slice(0, at), id = setting.slice(at + 1);
+			const { providers } = await sessionOf(context);
+			const matches = providers.filter((p) => (p.id === provider || p.type === provider || slug(p.name) === slug(provider)) && models.getModel(p.id, id) !== undefined);
+			if (matches.length === 1) { reported = undefined; return { model: { provider: matches[0]!.id, modelId: id } }; }
+			if (reported !== setting) {
+				reported = setting;
+				reportError("memory", new Error(`pi-tape.dream.model "${setting}" matches ${matches.length ? "more than one model provider" : "no model provider"} here; Dream uses the session's model.`));
+			}
+		}
+		const { main, model } = await sessionOf(context);
+		if (model) return { model: { provider: model.provider, modelId: model.model }, thinkingLevel: model.thinking };
+		const own = (await (await durable.conversation(main, context))!.agent(context));
+		return own.model ? { model: { provider: own.model.provider, modelId: own.model.modelId }, thinkingLevel: own.thinkingLevel } : undefined;
+	}
+	/**
+	 * Starts a Dream run when this session is due and holds enough new inputs; what it did. `models` are a hook's: without
+	 * them (at the worker's start) the run takes the session's model, or waits for a run's end when `pi-tape.dream.model`
+	 * is set; a chosen model they lack starts nothing.
 	 */
 	async function maybeStart(durable: Harness, ext: Extension, context: Context, models?: Models, now = Date.now()): Promise<string> {
 		const { settings, warnings } = parseDreamSettings(agentDir());
@@ -107,9 +143,14 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 		if (!settings.enabled) return "disabled";
 		const state = stateOf();
 		if (state.lastAttempt && now - Date.parse(state.lastAttempt) < settings.minHours * HOUR_MS) return "not-due";
-		if (models !== undefined) {
-			const model = (await (await durable.conversation(await mainOf(context), context))!.agent(context)).model;
-			if (model !== undefined && models.getModel(model.provider, model.modelId) === undefined) return "no-model";
+		let choice: Choice | undefined;
+		if (models === undefined) {
+			if (settings.model !== undefined) { retrySoon = true; return "no-models"; }
+			const { model } = await sessionOf(context);
+			choice = model ? { model: { provider: model.provider, modelId: model.model }, thinkingLevel: model.thinking } : undefined;
+		} else {
+			choice = await chooseModel(durable, settings.model, models, context);
+			if (choice !== undefined && models.getModel(choice.model.provider, choice.model.modelId) === undefined) return "no-model";
 		}
 		// Checked at most hourly, as Pi does; more often when `minHours` is shorter, so a session due sooner is checked then.
 		if (!retrySoon && now - lastCheck < Math.min(HOUR_MS, settings.minHours * HOUR_MS)) return "checked-recently";
@@ -127,7 +168,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 			throw new Error("memory: the Dream state could not be saved");
 		}
 		const previous = state.lastAttempt === undefined ? {} : { previousAttempt: state.lastAttempt };
-		await startOrFail(durable, ext, id, { since, until: startedAt, startedAt, done: { reports: [], changed: [], suggestions: 0 }, ...previous }, async () => sources, context);
+		await startOrFail(durable, ext, id, { since, until: startedAt, startedAt, done: { reports: [], changed: [], suggestions: 0 }, ...previous, ...choice }, async () => sources, context);
 		return "started";
 	}
 
@@ -135,7 +176,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 	 * `start` on the sources `sources()` gives; when either throws, run `id` ends failed: its conversation, if made,
 	 * marked finished (so recovery leaves it), its report, the lock released, and the notice.
 	 */
-	async function startOrFail(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done; previousAttempt?: string }, sources: () => Promise<DreamSource[]>, context: Context) {
+	async function startOrFail(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done; previousAttempt?: string } & Partial<Choice>, sources: () => Promise<DreamSource[]>, context: Context) {
 		const made: { cid?: ConversationId } = {};
 		try {
 			await start(durable, ext, id, run, await sources(), made, context);
@@ -156,14 +197,16 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 	}
 
 	/** One batch's run in a new Dream conversation. */
-	async function start(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done; previousAttempt?: string }, sources: DreamSource[], made: { cid?: ConversationId }, context: Context) {
+	async function start(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done; previousAttempt?: string } & Partial<Choice>, sources: DreamSource[], made: { cid?: ConversationId }, context: Context) {
 		const ids = reportIds();
 		for (const old of ids.slice(0, Math.max(0, ids.length - (RUNS_KEPT - 1)))) { fs.rmSync(reportPath(old), { force: true }); fs.rmSync(dir(old), { recursive: true, force: true }); }
 		const batch = dreamBatch(sources);
-		const model = (await (await durable.conversation(await mainOf(context), context))!.agent(context)).model;
+		// No model chosen (the session has none): the main conversation's.
+		const own = run.model === undefined ? await (await durable.conversation(await mainOf(context), context))!.agent(context) : undefined;
+		const model = run.model ?? own?.model, thinkingLevel = run.model === undefined ? own?.thinkingLevel : run.thinkingLevel;
 		const conv = await durable.createConversation({
 			ownership: { kind: "ownerless" },
-			agent: { extensions: [ext], maxTurns: MAX_TURNS, ...(model ? { model } : {}) },
+			agent: { extensions: [ext], maxTurns: MAX_TURNS, ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel: thinkingLevel as never } : {}) },
 			init: async (tx, cid) => {
 				const mark = await tx.doc(DreamMark, cid);
 				Object.assign(mark, { run: id, ...run, advance: batch.advance, more: batch.more, originals: [], finished: false });
@@ -234,7 +277,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 				if (lock.writeLock(now, next, id)) {
 					handedOff = true;
 					const sources = async () => (await unread(durable, state.cursors ?? {}, Date.parse(mark.since), context)).sources;
-					return await startOrFail(durable, ext, next, { since: mark.since, until: mark.until, startedAt: new Date(now).toISOString(), done }, sources, context);
+					return await startOrFail(durable, ext, next, { since: mark.since, until: mark.until, startedAt: new Date(now).toISOString(), done, ...(mark.model ? { model: mark.model } : {}), ...(mark.thinkingLevel ? { thinkingLevel: mark.thinkingLevel } : {}) }, sources, context);
 				}
 			}
 		} catch (e) {

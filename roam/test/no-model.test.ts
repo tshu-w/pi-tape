@@ -1,5 +1,4 @@
-// A Dream run whose model is not available (a session's model provider not applied yet) counts as no attempt: no
-// failed notice, the lock released, no cursor moved, and the session tried again at the next check.
+// Dream takes the session's model: a main conversation's own model that is missing does not stop it.
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -53,44 +52,14 @@ const notices = async () => {
 };
 const stateOf = () => { try { return JSON.parse(fs.readFileSync(statePath, "utf8")).sessions[h.session] ?? {}; } catch { return {}; } };
 
-it("a Dream run without its model is no attempt, at a run's end and at the worker's start, and runs once the model is back", async () => {
+it("a main conversation whose model is missing does not keep Dream from running on the session's model", async () => {
 	h.respond(Array(80).fill(router));
 	await h.ask("I like tea", context);
 	fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ "pi-tape": { dream: { enabled: true, minHours: 1, minMessages: 1 } } }));
-	let main = (await (await h.harness(context)).durable.root(context))!;
+	const main = (await (await h.harness(context)).durable.root(context))!;
 	const model = (await main.agent(context)).model!;
-	// The main conversation's model points at a provider not there.
 	await main.configure({ model: { ...model, provider: "missing-provider" } } as never, context);
-
-	// At a run's end the model is checked first: no Dream conversation, however many runs end.
-	for (const text of ["I like green tea", "and black tea", "and white tea"]) await h.ask(text, context);
-	await sleep(200);
-	assert.deepEqual(await dreamIds(), []);
-	assert.deepEqual(await notices(), []);
-	assert.equal(stateOf().lastAttempt, undefined);
-
-	// At the worker's start nothing is there to check against: its run ends `no_model`, which counts as no attempt.
-	await h.restart(context);
-	h.respond(Array(80).fill(router));
-	const { DreamMark } = await import("../own.ts");
-	const durable = (await h.harness(context)).durable;
-	for (const end = Date.now() + 30_000; ; ) {
-		const ids = await dreamIds();
-		if (ids.length > 0 && ((await durable.snapshot(DreamMark, ids[0] as never, context)) as any)?.finished) break;
-		if (Date.now() > end) throw new Error("no Dream run at the worker's start");
-		await sleep(25);
-	}
-	await sleep(200);
-	assert.equal((await dreamIds()).length, 1);
-	assert.deepEqual(await notices(), [], "no failed notice");
-	assert.equal(fs.existsSync(path.join(agentDir, "tape", "dream", "lock")), false);
-	assert.equal(stateOf().lastAttempt, undefined, "the attempt is not counted");
-	assert.equal(stateOf().cursors, undefined);
-
-	// With the model back, the next run's end runs it and it succeeds.
-	main = (await durable.root(context))!;
-	await main.configure({ model } as never, context);
-	await h.ask("and oolong", context);
+	await h.ask("I like green tea", context);
 	let notice: any;
 	for (const end = Date.now() + 30_000; notice === undefined; ) {
 		notice = (await notices())[0];
@@ -99,5 +68,6 @@ it("a Dream run without its model is no attempt, at a run's end and at the worke
 	}
 	assert.equal(notice.data.failed, false, notice.data.text);
 	assert.equal(dreams, 1);
-	assert.equal((await dreamIds()).length, 2);
+	assert.equal(fs.existsSync(path.join(agentDir, "tape", "dream", "lock")), false);
+	assert.ok(stateOf().lastSuccess);
 });

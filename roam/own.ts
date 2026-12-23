@@ -22,6 +22,9 @@ export type DreamMarkState = {
 	finished: boolean;
 	/** The session's `lastAttempt` before this series, restored when its model is not available (no attempt). */
 	previousAttempt?: string;
+	/** The model the series runs on, chosen at its start. */
+	model?: { provider: string; modelId: string };
+	thinkingLevel?: string;
 };
 
 export const DreamMark = defineDoc<DreamMarkState>({
