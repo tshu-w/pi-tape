@@ -81,7 +81,10 @@ export default defineFacet((host) => {
 		self.contribute(HarnessPlugins, [ext]);
 		self.onLive(async (context) => {
 			live = context;
-			await until(harness, (open) => open !== undefined, context);
+			const open = await until(harness, (open) => open !== undefined, context);
+			// What the agent holds (its model providers among it) is applied only once the harness is ready: a Dream started
+			// before would find its model not available yet.
+			await open!.ready(context);
 			later(async (ctx) => {
 				await dream.recover(durable(), ext, ctx);
 				return dream.maybeStart(durable(), ext, ctx);
