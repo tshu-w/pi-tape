@@ -9,18 +9,20 @@ import {
 	type ToolCallEvent, type ToolCallEventResult, type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { type Cursors, type Done, type DreamRun, dreamStore } from "../core/dream.js";
+import {
+	addDone as add, changedText, type Cursors, type DreamItem, type DreamRun, type DreamSettings, dreamBatch, dreamStore, labeledText, messageBlock,
+	messageText, newRunId as nextRunId, outcome, parseDreamSettings, suggestionCount, summaryText,
+} from "../core/dream.js";
 import { processAlive } from "../core/mutex.js";
 import { isSubpath } from "./history.js";
 import { editPath, memoryDir, memoryFiles, normalizePath } from "./memory.js";
 
 export const DREAM_ENV = "PI_TAPE_DREAM";
 const ENTRY_TYPE = "tape-dream", HOUR_MS = 3_600_000;
-const RUNS_KEPT = 30, MAX_TURNS = 50, INPUT_BYTES = 200 * 1024;
+const RUNS_KEPT = 30, MAX_TURNS = 50;
 const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url)), DREAM_REQUEST = "Run the tape dream now.";
 
 export type { Cursors };
-type DreamSettings = { enabled: boolean; minHours: number; minMessages: number; model?: string };
 type DreamNotice = { text?: string; failed?: boolean; summary?: string; error?: string; report?: string };
 
 const dreamPath = (...p: string[]) => path.join(getAgentDir(), "tape", "dream", ...p);
@@ -33,29 +35,12 @@ let settingsWarnings: string[] = [];
 export function getDreamSettingsWarnings(): string[] { readDreamSettings(); return settingsWarnings; }
 
 export function readDreamSettings(): DreamSettings {
-	settingsWarnings = [];
-	const out: DreamSettings = { enabled: false, minHours: 24, minMessages: 30, model: undefined };
-	let section: any;
-	try { section = JSON.parse(fs.readFileSync(path.join(getAgentDir(), "settings.json"), "utf-8"))?.["pi-tape"]?.dream; } catch {}
-	if (section === undefined) return out;
-	if (!section || typeof section !== "object" || Array.isArray(section)) { settingsWarnings.push("Invalid pi-tape.dream; using defaults."); return out; }
-	for (const [key, ok] of [
-		["enabled", (v: any) => typeof v === "boolean"], ["minHours", (v: any) => typeof v === "number" && Number.isFinite(v) && v > 0],
-		["minMessages", (v: any) => Number.isInteger(v) && v >= 0], ["model", (v: any) => v === null || (typeof v === "string" && /^[^/\s]+\/\S+$/.test(v))],
-	] as const) {
-		if (section[key] === undefined) continue;
-		if (ok(section[key])) (out as any)[key] = section[key] === null ? undefined : section[key];
-		else settingsWarnings.push(`Invalid pi-tape.dream.${key}; using default.`);
-	}
-	return out;
+	const { settings, warnings } = parseDreamSettings(getAgentDir());
+	settingsWarnings = warnings;
+	return settings;
 }
 
-function newRunId(now: number): string {
-	const d = new Date(now), p = (n: number) => String(n).padStart(2, "0");
-	const min = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`, sec = `${min}${p(d.getSeconds())}`;
-	const last = reportIds().filter(id => id.startsWith(min)).at(-1);
-	for (let n = 0; ; n++) { const id = n === 0 ? min : n === 1 ? sec : `${sec}-${String(n).padStart(4, "0")}`; if (last === undefined || id > last) return id; }
-}
+const newRunId = (now: number) => nextRunId(now, reportIds());
 const entryTime = (entry: any) => { const raw = entry?.timestamp ?? entry?.message?.timestamp; const at = typeof raw === "number" ? raw : typeof raw === "string" ? Date.parse(raw) : NaN; return Number.isNaN(at) ? undefined : at; };
 
 const readSafe = (file: string): string | null => { try { return fs.readFileSync(file, "utf-8"); } catch { return null; } };
@@ -122,75 +107,27 @@ function* unread(cursors: Cursors, since: number, until: number) {
 	}
 }
 
-const messageText = (c: unknown, sep = "\n"): string => typeof c === "string" ? c : Array.isArray(c) ? c.filter((p: any) => p?.type === "text").map((p: any) => p.text).join(sep) : "";
-const WHOLE = 8000, STEP = 1000, CALL = 300;
-const head = (s: string, max: number) => s.slice(0, max > 0 && s.charCodeAt(max - 1) >= 0xd800 && s.charCodeAt(max - 1) <= 0xdbff ? max - 1 : max);
-const tail = (s: string, max: number) => max <= 0 ? "" : s.slice(s.charCodeAt(s.length - max) >= 0xdc00 && s.charCodeAt(s.length - max) <= 0xdfff ? s.length - max + 1 : s.length - max);
-function cut(text: string, max: number, ends = false): string {
-	if (text.length <= max) return text;
-	const a = head(text, ends ? max / 2 : max), b = ends ? tail(text, max / 2) : "", mark = `[... ${text.length - a.length - b.length} more characters truncated]`;
-	return b ? `${a}\n\n${mark}\n\n${b}` : `${a}\n\n${mark}`;
-}
-const callText = (call: any) => cut(`${call.name}(${Object.entries(call.arguments ?? {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")})`, CALL);
-
 function written(entry: any, summary: string | undefined): string | undefined {
-	if (entry.type === "compaction") return entry.id === summary ? `[Summary]: ${cut(String(entry.summary ?? ""), WHOLE, true)}` : undefined;
-	if (entry.type === "custom_message") { const shown = entry.display === true ? messageText(entry.content, "") : ""; return shown ? `[${entry.customType}]: ${cut(shown, STEP, true)}` : undefined; }
-	const m = entry.type === "message" ? entry.message : undefined;
-	if (m?.role === "user") { const t = cut(messageText(m.content, ""), WHOLE, true); return t ? `[User]: ${t}` : undefined; }
-	if (m?.role === "assistant") {
-		const calls = (Array.isArray(m.content) ? m.content : []).filter((p: any) => p?.type === "toolCall");
-		const t = cut(messageText(m.content, "\n"), calls.length ? STEP : WHOLE, true);
-		const a = t ? `[Assistant]: ${t}` : "", c = calls.length ? `[Assistant tool calls]: ${calls.map(callText).join("; ")}` : "";
-		return a && c ? `${a}\n\n${c}` : (a || c || undefined);
-	}
-	if (m?.role === "toolResult" && m.isError) {
-		const text = messageText(m.content, ""); if (!text) return undefined;
-		const nl = text.indexOf("\n"), line = head(nl === -1 ? text : text.slice(0, nl), CALL);
-		return `[Tool result]: ${line.length < text.length ? `${line}\n\n[... ${text.length - line.length} more characters truncated]` : line}`;
-	}
+	if (entry.type === "compaction") return entry.id === summary ? summaryText(String(entry.summary ?? "")) : undefined;
+	if (entry.type === "custom_message") return entry.display === true ? labeledText(entry.customType, messageText(entry.content, "")) : undefined;
+	return entry.type === "message" ? messageBlock(entry.message) : undefined;
 }
 
 export function dreamInput(cursors: Cursors, since: number, until: number) {
-	type Item = { id: string; at?: number; order: number; block: string };
-	type Cursor = { idx: number; sessionId: string; file: string; last?: string; items: Item[]; taken: number };
-	const sessions: Cursor[] = [], open: Cursor[] = [], advance: Cursors = {};
+	const sources = [];
 	for (const { sessionId, file, entries, last } of unread(cursors, since, until)) {
 		let summary: string | undefined;
 		for (let i = entries.length - 1; i >= 0; i--) if (entries[i].type === "compaction") { summary = entries[i].id; break; }
 		let order = since;
-		const items: Item[] = [];
+		const items: DreamItem[] = [];
 		for (const entry of entries) {
 			const at = entryTime(entry); order = at ?? order;
 			const text = written(entry, summary);
-			if (text) items.push({ id: entry.id, at, order, block: `${at === undefined ? `### entryId=${entry.id}` : `### entryId=${entry.id} · ${new Date(at).toISOString()}`}\n${text}` });
+			if (text) items.push({ id: entry.id, at, order, text });
 		}
-		if (!items.length) { if (last !== undefined) advance[sessionId] = last; continue; }
-		const s: Cursor = { idx: sessions.length, sessionId, file, last, items, taken: 0 };
-		sessions.push(s); open.push(s);
+		sources.push({ key: sessionId, heading: `## sessionFile=${file}`, last, items });
 	}
-	for (let bytes = 0; open.length && bytes < INPUT_BYTES; ) {
-		let best = 0;
-		for (let i = 1; i < open.length; i++) {
-			const a = open[i]!.items[open[i]!.taken]!, b = open[best]!.items[open[best]!.taken]!;
-			if (a.order < b.order || (a.order === b.order && open[i]!.idx < open[best]!.idx)) best = i;
-		}
-		const top = open[best]!, item = top.items[top.taken]!, sz = Buffer.byteLength(item.block) + 2;
-		if (bytes + sz > INPUT_BYTES) {
-			if (bytes) break;
-			let kept = item.block, bl = 0;
-			while ((bl = Buffer.byteLength(kept)) + 64 > INPUT_BYTES) kept = head(kept, Math.floor((kept.length * (INPUT_BYTES - 64)) / bl));
-			item.block = `${kept}\n\n[... ${item.block.length - kept.length} more characters truncated]`;
-		}
-		bytes += sz;
-		if (++top.taken >= top.items.length) open.splice(best, 1);
-	}
-	for (const s of sessions) { if (s.taken >= s.items.length) { if (s.last !== undefined) advance[s.sessionId] = s.last; } else if (s.taken) advance[s.sessionId] = s.items[s.taken - 1]!.id; }
-	const taken = sessions.filter(s => s.taken).sort((a, b) => a.items[0]!.order - b.items[0]!.order || a.idx - b.idx);
-	let minAt = Infinity, maxAt = -Infinity;
-	for (const s of taken) for (let i = 0; i < s.taken; i++) { const at = s.items[i]!.at; if (at !== undefined) { if (at < minAt) minAt = at; if (at > maxAt) maxAt = at; } }
-	const header = minAt <= maxAt ? `# Dream input\nRange: ${new Date(minAt).toISOString()} → ${new Date(maxAt).toISOString()}` : "# Dream input";
-	return { content: [header, ...taken.map(s => [`## sessionFile=${s.file}`, ...s.items.slice(0, s.taken).map(i => i.block)].join("\n\n"))].join("\n\n"), advance, more: open.length > 0 };
+	return dreamBatch(sources);
 }
 
 let lastCheck = Number.NEGATIVE_INFINITY;
@@ -217,15 +154,6 @@ export async function maybeStartDream(mode: string, now = Date.now(), onExit?: (
 	startRun(id, settings, onExit);
 	return "started";
 }
-
-const counted = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
-const changedText = (files: number) => (files ? `${counted(files, "file")} changed` : "no changes");
-const add = (done: Done | undefined, last: Done): Done => ({ reports: [...(done?.reports ?? []), ...last.reports], changed: [...new Set([...(done?.changed ?? []), ...last.changed])], suggestions: (done?.suggestions ?? 0) + last.suggestions });
-const outcome = (done: Done, error: string | undefined) => {
-	const changed = `${changedText(done.changed.length)}${error === undefined && done.suggestions ? ` · ${counted(done.suggestions, "suggestion")}` : ""}`;
-	const what = done.reports.length === 1 ? `${changed} · report: ${done.reports[0]}` : `${counted(done.reports.length, "run")} · ${changed} · reports: ${done.reports[0]} to ${path.basename(done.reports.at(-1)!)}`;
-	return error === undefined ? `Dream: ${what}` : `Dream failed: ${error} · ${what}`;
-};
 
 function startRun(id: string, settings: DreamSettings, onExit?: () => void): void {
 	const ids = reportIds();
@@ -333,7 +261,7 @@ export const dreamHooks = {
 			const answer = readOptional(reportPath(id)) ?? "", before = fs.existsSync(dreamPath(id)) ? `\nMemory before the run: ${dreamPath(id)}` : "";
 			fs.writeFileSync(reportPath(id), `Dream failed: ${error}\n${changed.length ? changedText(changed.length) : "No changes"}${before}\n${answer && `\n${answer}`}`);
 		}
-		const suggestions = succeeded ? ((run.report ?? "").match(/^## Suggestions\s*\n([\s\S]*?)(?=^## |$(?![\s\S]))/m)?.[1] ?? "").split("\n").filter(l => /^(?:[-*]|\d+[.)])\s+/.test(l)).length : 0;
+		const suggestions = succeeded ? suggestionCount(run.report ?? "") : 0;
 		const done = add(run.run.done, { reports: [reportPath(id)], changed, suggestions }), now = new Date(), state = readState();
 		if (state.lastRun?.id !== id) return releaseLock(id);
 		const cursors = succeeded ? { ...state.cursors, ...run.input.advance } : state.cursors;
