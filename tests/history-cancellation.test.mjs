@@ -108,3 +108,39 @@ test("disk search and view handle Unicode, blank lines, malformed JSON, CRLF, an
 	assert.match((await run({ action: "view", entryId: unicodeEntry.id, sessionFile: file })).content[0].text, /你好世界 🚀 CRLF-marker/);
 	assert.match((await run({ action: "view", entryId: finalEntry.id, sessionFile: file })).content[0].text, /末尾无换行 final-no-newline-marker/);
 });
+
+test("disk search prefilter skips ANSI escapes while matching unicode escapes, case-folded chars, and multi-term queries", async () => {
+	const agentDir = makeAgentDir();
+	const cwd = "/tmp/pi-tape-prefilter-alpha";
+	const sessionDir = path.join(agentDir, "sessions", "prefilter");
+	fs.mkdirSync(sessionDir, { recursive: true });
+	const ansiFile = path.join(sessionDir, "ansi.jsonl");
+	const unicodeFile = path.join(sessionDir, "unicode.jsonl");
+
+	const ansiEntry = makeEntry(0, "\x1b[32mPASS\x1b[0m alpha and beta");
+	fs.writeFileSync(ansiFile, [
+		JSON.stringify({ type: "session", cwd }),
+		JSON.stringify(ansiEntry),
+	].join("\n") + "\n", "utf8");
+
+	const escapedEntry = makeEntry(1, "PLACEHOLDER_ZH");
+	const foldedEntry = makeEntry(2, "f\u0130 \u212aelvin");
+	const ctrlEscEntry = { type: "custom", id: "entry-3", parentId: "entry-2", timestamp: "2026-08-01T00:00:03.000Z", customType: "note", data: "PLACEHOLDER_NL" };
+	fs.writeFileSync(unicodeFile, [
+		JSON.stringify({ type: "session", cwd }),
+		JSON.stringify(escapedEntry).replace("PLACEHOLDER_ZH", "\\u4e2d\\u6587"),
+		JSON.stringify(foldedEntry),
+		JSON.stringify(ctrlEscEntry).replace("PLACEHOLDER_NL", "\\u000afoo"),
+	].join("\n") + "\n", "utf8");
+
+	const ctx = makeCtx({ cwd, sessionFile: path.join(sessionDir, "current.jsonl"), sessionDir, branch: [], entries: [] });
+	const run = (params) => executeHistory(params, undefined, ctx, EMPTY_EXCLUSIONS);
+
+	assert.equal((await run({ action: "search", query: "no_such_term", scope: "all" })).details.total, 0);
+	assert.equal((await run({ action: "search", query: "alpha beta | missing", scope: "cwd" })).details.results[0].entryId, ansiEntry.id);
+	assert.equal((await run({ action: "search", query: "中文", scope: "all" })).details.results[0].entryId, escapedEntry.id);
+	assert.equal((await run({ action: "search", query: "fi", scope: "all" })).details.results[0].entryId, foldedEntry.id);
+	assert.equal((await run({ action: "search", query: "\u0307", scope: "all" })).details.results[0].entryId, foldedEntry.id);
+	assert.equal((await run({ action: "search", query: "kelvin", scope: "all" })).details.results[0].entryId, foldedEntry.id);
+	assert.equal((await run({ action: "search", query: "nfoo", kinds: ["custom"], scope: "all" })).details.results[0].entryId, ctrlEscEntry.id);
+});

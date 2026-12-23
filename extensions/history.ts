@@ -126,40 +126,65 @@ async function readSessionHeader(file: string, signal?: AbortSignal): Promise<{ 
 	} finally { await handle.close(); }
 }
 
-function buildPrefilter(query: string[][], kindSet: Set<Kind>) {
+const NON_CTRL_U_RX = /\\u(?:[^0]|0[^0]|00(?:[^01]|0[89aAcCdD]))/;
+type Prefilter = { source: string; flags: string; test: (s: string) => boolean; line?: (s: string) => boolean };
+
+function buildPrefilter(query: string[][], kindSet: Set<Kind>): Prefilter | undefined {
 	const safeTerm = (t: string) => t.length <= 2000 && !"null".includes(t) && !/[\x00-\x20"\\\/():,{}\[\]]/.test(t) && !/^[0-9e.+-]+$/i.test(t) && [...t].every(c => c.toLowerCase() === c.toUpperCase() || /^[a-z]$/i.test(c));
 	if (query.length) {
 		const groups: RegExp[][] = [], coarse: string[] = [];
-		let totalLen = 0;
+		let totalLen = 0, hasI = false, hasK = false;
 		for (const g of query) {
 			const safe = g.filter(safeTerm);
 			if (!safe.length) return undefined;
 			const best = escapeRx(safe.reduce((a, b) => (b.length > a.length ? b : a)));
 			if ((totalLen += best.length) > 4000) return undefined;
+			for (const t of safe) { if (t.includes("i") || t.includes("\u0307")) hasI = true; if (t.includes("k")) hasK = true; }
 			groups.push(safe.map(t => new RegExp(escapeRx(t), "i")));
 			coarse.push(best);
 		}
-		const rx = new RegExp(`\\\\u|\u0130|\u212a|${coarse.join("|")}`, "i");
-		return { file: (s: string) => rx.test(s), line: (s: string) => rx.test(s) && (s.includes("\\u") || s.includes("\u0130") || s.includes("\u212a") || groups.some(rxs => rxs.every(r => r.test(s)))) };
+		const source = [...coarse, ...(hasI ? ["\u0130"] : []), ...(hasK ? ["\u212a"] : [])].join("|");
+		const rx = new RegExp(source, "i");
+		const line = groups.some(g => g.length > 1)
+			? (s: string) => (hasI && s.includes("\u0130")) || (hasK && s.includes("\u212a")) || groups.some(rxs => rxs.every(r => r.test(s)))
+			: undefined;
+		return { source, flags: "gi", test: (s: string) => rx.test(s), line };
 	}
-	const fn = kindSet.size === 1 ? (kindSet.has("branch_summary") ? (s: string) => s.includes("\\u") || s.includes("branch_summary") : kindSet.has("compaction") ? (s: string) => s.includes("\\u") || s.includes("compaction") || s.includes("tapeAnchor") : kindSet.has("custom") ? (s: string) => s.includes("\\u") || s.includes("custom") : undefined) : undefined;
-	return fn && { file: fn, line: fn };
+	const source = kindSet.size === 1 ? (kindSet.has("branch_summary") ? "branch_summary" : kindSet.has("compaction") ? "compaction|tapeAnchor" : kindSet.has("custom") ? "custom" : undefined) : undefined;
+	if (!source) return undefined;
+	const rx = new RegExp(source);
+	return { source, flags: "g", test: (s: string) => rx.test(s) };
 }
 
-async function parsedSession(file: string, signal?: AbortSignal, prefilter?: { file: (s: string) => boolean; line: (s: string) => boolean }, needCwd = false) {
+async function parsedSession(file: string, signal?: AbortSignal, prefilter?: Prefilter, needCwd = false) {
 	let raw: string;
-	try { raw = await fs.promises.readFile(file, { encoding: "utf8", signal }); } catch (e: any) { aborted(signal); if (e.code === "ENOENT") return undefined; throw e; }
+	try { raw = (await fs.promises.readFile(file, { signal })).toString("utf8"); } catch (e: any) { aborted(signal); if (e.code === "ENOENT") return undefined; throw e; }
 	aborted(signal);
-	if (prefilter && !prefilter.file(raw)) return { cwd: undefined, entries: [] };
 	const entries: any[] = [];
 	let cwd: string | undefined, lines = 0;
+	if (prefilter && !NON_CTRL_U_RX.test(raw)) {
+		const rx = new RegExp(needCwd ? `${prefilter.source}|"session"` : prefilter.source, prefilter.flags);
+		for (let m: RegExpExecArray | null; (m = rx.exec(raw)) !== null; ) {
+			if (lines > 0 && lines % HISTORY_BATCH === 0) { await yieldTick(); aborted(signal); }
+			lines++;
+			const start = raw.lastIndexOf("\n", m.index) + 1, nl = raw.indexOf("\n", m.index), end = nl === -1 ? raw.length : nl;
+			rx.lastIndex = end + 1;
+			const line = raw.slice(start, end);
+			const matched = (!needCwd || prefilter.test(line)) && (!prefilter.line || prefilter.line(line));
+			if (matched || (needCwd && line.includes('"session"'))) {
+				try { const e = JSON.parse(line); if (e.type === "session") cwd = e.cwd; else if (matched) entries.push(e); } catch {}
+			}
+			if (nl === -1) break;
+		}
+		return { cwd, entries };
+	}
 	for (let s = 0; s < raw.length; ) {
 		if (lines > 0 && lines % HISTORY_BATCH === 0) { await yieldTick(); aborted(signal); }
 		lines++;
 		const nl = raw.indexOf("\n", s), line = raw.slice(s, nl === -1 ? raw.length : nl);
 		s = nl === -1 ? raw.length : nl + 1;
 		if (!line.length || (line.charCodeAt(0) <= 32 && !line.trim())) continue;
-		if (prefilter && !prefilter.line(line) && !(needCwd && line.includes('"session"'))) continue;
+		if (prefilter && !NON_CTRL_U_RX.test(line) && (!prefilter.test(line) || (prefilter.line && !prefilter.line(line))) && !(needCwd && line.includes('"session"'))) continue;
 		try { const e = JSON.parse(line); if (e.type === "session") cwd = e.cwd; else entries.push(e); } catch {}
 	}
 	return { cwd, entries };
