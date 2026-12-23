@@ -16,6 +16,8 @@ import { DreamConversations, DreamMark, type DreamMarkState } from "./own.ts";
 import { DreamNotice } from "./contract.ts";
 
 const HOUR_MS = 3_600_000, RUNS_KEPT = 30, MAX_TURNS = 50;
+/** A report: the `## Changes` section `dream-prompt.ts` asks for. An answer without it is no report. */
+const REPORT = /^## Changes\s*$/m;
 const SUMMARY = /<summary>\n([\s\S]*)\n<\/summary>$/;
 
 type SessionState = { lastAttempt?: string; lastSuccess?: string; firstSince?: string; cursors?: Cursors };
@@ -209,7 +211,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 			else if (end.kind === "answered") {
 				const answer = (await durable.commit((tx) => tx.entry(end.answer), context))?.model?.[0] as any;
 				report = messageText(answer?.content, "\n");
-				error = answer?.stopReason === "error" || answer?.stopReason === "aborted" ? (answer.errorMessage || `model run ${answer.stopReason}`) : answer?.stopReason !== "stop" || !report.trim() ? "the run ended without a complete report" : undefined;
+				error = answer?.stopReason === "error" || answer?.stopReason === "aborted" ? (answer.errorMessage || `model run ${answer.stopReason}`) : answer?.stopReason !== "stop" || !REPORT.test(report) ? "the run ended without a complete report" : undefined;
 			} else error = end.reason === "turn_limit" ? "the run ended turn_limit" : end.detail || "the run ended without an answer";
 			const memory = path.join(agentDir(), "tape", "memory"), changed: string[] = [];
 			for (const o of mark.originals) {
