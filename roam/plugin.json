@@ -1,0 +1,8 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "tshuw.memory",
+	"version": "0.1.0",
+	"title": "Memory",
+	"description": "Memory files shared with Pi: the MEMORY.md index in every conversation, a memory tool, and Dream, which reviews this session's conversations and updates memory.",
+	"icon": "history"
+}

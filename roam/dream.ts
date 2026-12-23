@@ -1,0 +1,192 @@
+// Dream on Roam: when this session is due, its conversations' entries no earlier run reviewed go to a Dream
+// conversation of their own (ownerless: in no list), which has only this plugin's extension, so it changes memory with
+// the memory tool alone. Pi's Dream lock (`<agent-dir>/tape/dream/lock`) keeps one Dream at a time across Pi and Roam;
+// Roam's state, reports, and backups live in `<agent-dir>/tape/dream-roam/`, each session's cursors its own.
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { type Context, reportError } from "@earendil-works/pi-roam/v1";
+import { conversationKey, INPUT_ENTRY, saidParts } from "@earendil-works/pi-roam/v1/harness";
+import { type ConversationId, type EntryRecord, type Extension, type Harness, LiveDoc, type RunEnd } from "@earendil-works/pi-roam/v1/worker";
+import {
+	addDone, changedText, type Cursors, type Done, type DreamItem, type DreamSource, dreamBatch, dreamStore, labeledText, messageBlock,
+	messageText, newRunId, outcome, parseDreamSettings, suggestionCount, summaryText,
+} from "../core/dream.ts";
+import { withMutexSync } from "../core/mutex.ts";
+import { DreamConversations, DreamMark, type DreamMarkState } from "./own.ts";
+import { DreamNotice } from "./contract.ts";
+
+const HOUR_MS = 3_600_000, RUNS_KEPT = 30, MAX_TURNS = 50;
+const SUMMARY = /<summary>\n([\s\S]*)\n<\/summary>$/;
+
+type SessionState = { lastAttempt?: string; lastSuccess?: string; firstSince?: string; cursors?: Cursors };
+type RoamState = { sessions: Record<string, SessionState> };
+
+/** Dream for one session's worker, its files under `agentDir()`. */
+export function roamDream(agentDir: () => string, session: string, mainOf: (context: Context) => Promise<ConversationId>) {
+	const dir = (...p: string[]) => path.join(agentDir(), "tape", "dream-roam", ...p);
+	const reportPath = (id: string) => dir(`${id}.md`);
+	const lock = dreamStore(() => path.join(agentDir(), "tape", "dream"));
+	const reportIds = () => { try { return fs.readdirSync(dir()).filter(n => n.endsWith(".md")).map(n => n.slice(0, -3)).sort(); } catch { return []; } };
+	const readOptional = (file: string): string | null => { try { return fs.readFileSync(file, "utf-8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; } };
+
+	const readAll = (): RoamState => {
+		try { const raw = JSON.parse(fs.readFileSync(dir("state.json"), "utf-8")); return raw && typeof raw.sessions === "object" && raw.sessions ? raw : { sessions: {} }; }
+		catch { return { sessions: {} }; }
+	};
+	/** This session's state, changed by `change` within a mutex other workers take too. */
+	const updateState = (change: (state: SessionState) => SessionState) => withMutexSync(dir("state.json.mutex"), 10_000, 200, () => {
+		const all = readAll();
+		all.sessions[session] = change(all.sessions[session] ?? {});
+		fs.mkdirSync(dir(), { recursive: true });
+		const tmp = `${dir("state.json")}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, `${JSON.stringify(all, null, 2)}\n`);
+		fs.renameSync(tmp, dir("state.json"));
+		return all.sessions[session]!;
+	});
+	const stateOf = () => readAll().sessions[session] ?? {};
+
+	/** An entry as Dream's input shows it. */
+	function written(entry: EntryRecord, summary: number | undefined): string | undefined {
+		const m = entry.model?.[0] as any;
+		if (entry.kind === "pi.compaction") return entry.id === summary ? summaryText(SUMMARY.exec(messageText(m?.content, ""))?.[1] ?? "") : undefined;
+		if (entry.kind === INPUT_ENTRY) {
+			const author = (entry.data as { author?: { kind: string } } | undefined)?.author;
+			const said = { ...m, content: Array.isArray(m?.content) ? saidParts(m.content, entry) : m?.content };
+			return !author || author.kind === "person" ? messageBlock(said) : labeledText(author.kind, messageText(said.content, ""));
+		}
+		if (entry.kind === "pi.user" || entry.kind === "pi.assistant" || entry.kind === "pi.tool-result") return messageBlock(m);
+	}
+	const isPersonInput = (entry: EntryRecord) => entry.kind === INPUT_ENTRY && (entry.data as { author?: { kind: string } } | undefined)?.author?.kind === "person";
+
+	/** The session's conversations' unread entries (Dream's own conversations left out), and how many people's inputs. */
+	async function unread(durable: Harness, cursors: Cursors, since: number, context: Context) {
+		return durable.commit(async (tx) => {
+			const own = new Set((await tx.doc(DreamConversations)).ids);
+			const sources: DreamSource[] = [];
+			let inputs = 0;
+			for (let page: any = { next: undefined }, first = true; first || page.next !== undefined; first = false) {
+				page = await tx.scanConversations({}, 100, page.next);
+				for (const c of page.items) {
+					if (own.has(c.id)) continue;
+					const key = conversationKey(c.id), cursor = cursors[key] === undefined ? undefined : Number(cursors[key]);
+					const entries: EntryRecord[] = [];
+					for (let p: any = { next: undefined }, f = true; f || p.next !== undefined; f = false) {
+						p = await tx.scanEntries({ conversationId: c.id, order: "ascending", ...(cursor === undefined ? {} : { minEntryId: (cursor + 1) as never }) }, 500, p.next);
+						for (const e of p.items) if (cursor !== undefined || ((e.model?.[0] as any)?.timestamp ?? 0) > since) entries.push(e);
+					}
+					const summary = entries.findLast((e) => e.kind === "pi.compaction")?.id;
+					let order = since;
+					const items: DreamItem[] = [];
+					for (const e of entries) {
+						if (isPersonInput(e)) inputs++;
+						const at = (e.model?.[0] as any)?.timestamp as number | undefined;
+						order = at ?? order;
+						const text = written(e, summary);
+						if (text) items.push({ id: String(e.id), at, order, text });
+					}
+					const last = entries.at(-1)?.id;
+					sources.push({ key, heading: `## conversation=${key}`, ...(last === undefined ? {} : { last: String(last) }), items });
+				}
+			}
+			return { sources, inputs };
+		}, context);
+	}
+
+	let lastCheck = Number.NEGATIVE_INFINITY;
+	/** Starts a Dream run when this session is due and holds enough new inputs; what it did. */
+	async function maybeStart(durable: Harness, ext: Extension, context: Context, now = Date.now()): Promise<string> {
+		const { settings, warnings } = parseDreamSettings(agentDir());
+		for (const w of warnings) reportError("memory", new Error(w));
+		if (!settings.enabled) return "disabled";
+		const state = stateOf();
+		if (state.lastAttempt && now - Date.parse(state.lastAttempt) < settings.minHours * HOUR_MS) return "not-due";
+		if (now - lastCheck < HOUR_MS) return "checked-recently";
+		lastCheck = now;
+		const since = (!state.cursors && state.lastSuccess) || state.firstSince || new Date(now - settings.minHours * HOUR_MS).toISOString();
+		if (state.firstSince !== since) updateState((s) => ({ ...s, firstSince: since }));
+		const { sources, inputs } = await unread(durable, state.cursors ?? {}, Date.parse(since), context);
+		if (inputs < settings.minMessages) return "too-few-messages";
+		const id = newRunId(now, reportIds());
+		if (!lock.writeLock(now, id, "acquire")) return "locked";
+		const startedAt = new Date(now).toISOString();
+		updateState((s) => ({ ...s, lastAttempt: startedAt }));
+		await start(durable, ext, id, { since, until: startedAt, startedAt, done: { reports: [], changed: [], suggestions: 0 } }, sources, context);
+		return "started";
+	}
+
+	/** One batch's run in a new Dream conversation. */
+	async function start(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done }, sources: DreamSource[], context: Context) {
+		const ids = reportIds();
+		for (const old of ids.slice(0, Math.max(0, ids.length - (RUNS_KEPT - 1)))) { fs.rmSync(reportPath(old), { force: true }); fs.rmSync(dir(old), { recursive: true, force: true }); }
+		const batch = dreamBatch(sources);
+		const model = (await (await durable.conversation(await mainOf(context), context))!.agent(context)).model;
+		const conv = await durable.createConversation({
+			ownership: { kind: "ownerless" },
+			agent: { extensions: [ext], maxTurns: MAX_TURNS, ...(model ? { model } : {}) },
+			init: async (tx, cid) => {
+				const mark = await tx.doc(DreamMark, cid);
+				Object.assign(mark, { run: id, ...run, advance: batch.advance, more: batch.more, originals: [], finished: false });
+				(await tx.doc(DreamConversations)).ids.push(cid);
+			},
+		}, context);
+		await conv.submit({ type: "input", content: batch.content }, context);
+	}
+
+	/** Ends the run of Dream conversation `cid`: its report, cursors, notice, and the next batch while entries remain. */
+	async function finish(durable: Harness, ext: Extension, cid: ConversationId, end: RunEnd | undefined, context: Context) {
+		const mark = await durable.snapshot(DreamMark, cid, context) as DreamMarkState | undefined;
+		if (!mark?.run || mark.finished) return;
+		await durable.commit(async (tx) => { (await tx.doc(DreamMark, cid)).finished = true; }, context);
+		const { run: id } = mark;
+		let report = "", error: string | undefined;
+		if (end === undefined) error = "the dream run was interrupted";
+		else if (end.kind === "answered") {
+			const answer = (await durable.commit((tx) => tx.entry(end.answer), context))?.model?.[0] as any;
+			report = messageText(answer?.content, "\n");
+			error = answer?.stopReason === "error" || answer?.stopReason === "aborted" ? (answer.errorMessage || `model run ${answer.stopReason}`) : answer?.stopReason !== "stop" || !report.trim() ? "the run ended without a complete report" : undefined;
+		} else error = end.reason === "turn_limit" ? "the run ended turn_limit" : end.detail || "the run ended without an answer";
+		const memory = path.join(agentDir(), "tape", "memory"), changed: string[] = [];
+		for (const o of mark.originals) {
+			const backup = dir(id, o.label), now = readOptional(path.join(memory, o.label));
+			if (now === (o.existed ? readOptional(backup) : null)) fs.rmSync(backup, { force: true }); else changed.push(o.label);
+		}
+		if (!mark.originals.some((o) => o.existed && changed.includes(o.label))) fs.rmSync(dir(id), { recursive: true, force: true });
+		fs.mkdirSync(dir(), { recursive: true });
+		if (error === undefined) fs.writeFileSync(reportPath(id), report);
+		else {
+			const before = fs.existsSync(dir(id)) ? `\nMemory before the run: ${dir(id)}` : "";
+			fs.writeFileSync(reportPath(id), `Dream failed: ${error}\n${changed.length ? changedText(changed.length) : "No changes"}${before}\n${report && `\n${report}`}`);
+		}
+		const done = addDone(mark.done, { reports: [reportPath(id)], changed, suggestions: error === undefined ? suggestionCount(report) : 0 });
+		if (error === undefined) {
+			const state = updateState((s) => ({ ...s, cursors: { ...s.cursors, ...mark.advance }, lastSuccess: mark.startedAt }));
+			if (mark.more && state) {
+				const now = Date.now(), next = newRunId(now, reportIds());
+				if (lock.writeLock(now, next, id)) {
+					const { sources } = await unread(durable, state.cursors ?? {}, Date.parse(mark.since), context);
+					return start(durable, ext, next, { since: mark.since, until: mark.until, startedAt: new Date(now).toISOString(), done }, sources, context);
+				}
+			}
+		}
+		lock.releaseLock(id);
+		const main = await durable.conversation(await mainOf(context), context);
+		await main!.submit({ type: "write", entry: { kind: DreamNotice.kind, data: { text: outcome(done, error), failed: error !== undefined } } }, context);
+	}
+
+	/** Dream conversations whose run ended while no worker followed them: ended as interrupted. */
+	async function recover(durable: Harness, ext: Extension, context: Context) {
+		const ids = (await durable.snapshot(DreamConversations, context))?.ids ?? [];
+		for (const cid of ids) {
+			const mark = await durable.snapshot(DreamMark, cid as ConversationId, context) as DreamMarkState | undefined;
+			if (!mark?.run || mark.finished) continue;
+			const conv = await durable.conversation(cid as ConversationId, context);
+			const live = await durable.snapshot(LiveDoc, cid as ConversationId, context);
+			if (conv && live?.run === undefined) await finish(durable, ext, cid as ConversationId, undefined, context);
+		}
+	}
+
+	/** Renews this run's lock while it works: at each request of its conversation. */
+	const renew = (run: string) => lock.writeLock(Date.now(), run, run);
+
+	return { maybeStart, finish, recover, renew };
+}
