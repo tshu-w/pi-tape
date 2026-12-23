@@ -66,7 +66,7 @@ export default defineFacet((host) => {
 						const id = api.conversationId;
 						later(async (context) => {
 							if (await isDream(id, context)) return dream.finish(durable(), ext, id, end, context);
-							return dream.maybeStart(durable(), ext, context);
+							return dream.maybeStart(durable(), ext, context, api.models);
 						});
 					},
 				}),

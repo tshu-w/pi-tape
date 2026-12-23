@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type Context, reportError } from "@earendil-works/pi-roam/v1";
 import { conversationKey, INPUT_ENTRY, saidParts } from "@earendil-works/pi-roam/v1/harness";
-import { type ConversationId, type EntryRecord, type Extension, type Harness, LiveDoc, type RunEnd } from "@earendil-works/pi-roam/v1/worker";
+import { type ConversationId, type EntryRecord, type Extension, type Harness, LiveDoc, type Models, type RunEnd } from "@earendil-works/pi-roam/v1/worker";
 import {
 	addDone, changedText, type Cursors, type Done, type DreamItem, type DreamSource, dreamBatch, dreamStore, labeledText, messageBlock,
 	messageText, newRunId, outcome, parseDreamSettings, suggestionCount, summaryText,
@@ -93,14 +93,24 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 	}
 
 	let lastCheck = Number.NEGATIVE_INFINITY;
-	/** Starts a Dream run when this session is due and holds enough new inputs; what it did. */
-	async function maybeStart(durable: Harness, ext: Extension, context: Context, now = Date.now()): Promise<string> {
+	/** Set when a run found no model: the next check skips the hourly throttle once. */
+	let retrySoon = false;
+	/**
+	 * Starts a Dream run when this session is due and holds enough new inputs; what it did. With `models` (a hook's),
+	 * a main model they lack starts nothing.
+	 */
+	async function maybeStart(durable: Harness, ext: Extension, context: Context, models?: Models, now = Date.now()): Promise<string> {
 		const { settings, warnings } = parseDreamSettings(agentDir());
 		for (const w of warnings) reportError("memory", new Error(w));
 		if (!settings.enabled) return "disabled";
 		const state = stateOf();
 		if (state.lastAttempt && now - Date.parse(state.lastAttempt) < settings.minHours * HOUR_MS) return "not-due";
-		if (now - lastCheck < HOUR_MS) return "checked-recently";
+		if (models !== undefined) {
+			const model = (await (await durable.conversation(await mainOf(context), context))!.agent(context)).model;
+			if (model !== undefined && models.getModel(model.provider, model.modelId) === undefined) return "no-model";
+		}
+		if (!retrySoon && now - lastCheck < HOUR_MS) return "checked-recently";
+		retrySoon = false;
 		lastCheck = now;
 		const since = (!state.cursors && state.lastSuccess) || state.firstSince || new Date(now - settings.minHours * HOUR_MS).toISOString();
 		if (state.firstSince !== since) updateState((s) => ({ ...s, firstSince: since }));
@@ -188,7 +198,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 				fs.rmSync(dir(id), { recursive: true, force: true });
 			} finally {
 				lock.releaseLock(id);
-				lastCheck = Number.NEGATIVE_INFINITY;
+				retrySoon = true;
 			}
 			return;
 		}
