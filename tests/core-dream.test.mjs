@@ -10,9 +10,14 @@ const dir = makeAgentDir();
 const core = await loadExtension("../core/dream");
 const { agentDir } = await loadExtension("../core/agent-dir");
 
-test("the agent directory comes from PI_CODING_AGENT_DIR, a leading ~ the home directory, else the fallback", () => {
+test("the agent directory is Pi's getAgentDir for PI_CODING_AGENT_DIR, else the fallback", async () => {
+	const { getAgentDir } = await import("@earendil-works/pi-coding-agent");
 	const saved = process.env.PI_CODING_AGENT_DIR;
 	try {
+		for (const value of ["~", "~/x", "rel/dir/", "/abs/dir/", "file:///tmp/a%20b"]) {
+			process.env.PI_CODING_AGENT_DIR = value;
+			assert.equal(agentDir(), getAgentDir(), value);
+		}
 		process.env.PI_CODING_AGENT_DIR = "~/x";
 		assert.equal(agentDir(), path.join(os.homedir(), "x"));
 		delete process.env.PI_CODING_AGENT_DIR;
