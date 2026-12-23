@@ -111,7 +111,8 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 			const model = (await (await durable.conversation(await mainOf(context), context))!.agent(context)).model;
 			if (model !== undefined && models.getModel(model.provider, model.modelId) === undefined) return "no-model";
 		}
-		if (!retrySoon && now - lastCheck < HOUR_MS) return "checked-recently";
+		// Checked at most hourly, as Pi does; more often when `minHours` is shorter, so a session due sooner is checked then.
+		if (!retrySoon && now - lastCheck < Math.min(HOUR_MS, settings.minHours * HOUR_MS)) return "checked-recently";
 		retrySoon = false;
 		lastCheck = now;
 		const since = (!state.cursors && state.lastSuccess) || state.firstSince || new Date(now - settings.minHours * HOUR_MS).toISOString();
