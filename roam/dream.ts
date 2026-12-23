@@ -16,8 +16,8 @@ import { DreamConversations, DreamMark, type DreamMarkState } from "./own.ts";
 import { DreamNotice } from "./contract.ts";
 
 const HOUR_MS = 3_600_000, RUNS_KEPT = 30, MAX_TURNS = 50;
-/** A report: the `## Changes` section `dream-prompt.ts` asks for. An answer without it is no report. */
-const REPORT = /^## Changes\s*$/m;
+/** A report: the sections `dream-prompt.ts` asks for, under headings in any language. An answer with none is no report. */
+const REPORT = /^## \S/m;
 const SUMMARY = /<summary>\n([\s\S]*)\n<\/summary>$/;
 
 type SessionState = { lastAttempt?: string; lastSuccess?: string; firstSince?: string; cursors?: Cursors };

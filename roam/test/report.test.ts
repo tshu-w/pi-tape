@@ -52,3 +52,26 @@ it("an answer without the report's sections fails the run", async () => {
 	assert.equal(state.cursors, undefined);
 	assert.equal(state.lastSuccess, undefined);
 });
+
+it("a report under translated headings succeeds", async () => {
+	h.respond(Array(50).fill((ctx: any) => {
+		const first = textOf(ctx.messages.find((m: any) => m.role === "user") ?? { content: "" });
+		return first.startsWith("# Dream input") ? say("## 变更\n无\n## 建议\n") : say("ok");
+	}));
+	const all = JSON.parse(fs.readFileSync(path.join(agentDir, "tape", "dream-roam", "state.json"), "utf8"));
+	all.sessions[h.session] = { ...all.sessions[h.session], lastAttempt: new Date(Date.now() - 2 * 3_600_000).toISOString() };
+	fs.writeFileSync(path.join(agentDir, "tape", "dream-roam", "state.json"), JSON.stringify(all));
+	await h.restart(context);
+	h.respond(Array(50).fill((ctx: any) => {
+		const first = textOf(ctx.messages.find((m: any) => m.role === "user") ?? { content: "" });
+		return first.startsWith("# Dream input") ? say("## 变更\n无\n## 建议\n") : say("ok");
+	}));
+	const main = (await (await h.harness(context)).durable.root(context))!;
+	let notice: any;
+	for (const end = Date.now() + 30_000; notice === undefined; ) {
+		notice = (await main.entries({}, 100, undefined, context)).items.find((e) => e.kind === "tshuw.memory.dream" && !(e.data as any).failed);
+		if (Date.now() > end) throw new Error("no successful Dream notice");
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	assert.match(notice.data.text, /^Dream: no changes · report: /);
+});
