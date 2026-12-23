@@ -78,6 +78,7 @@ test("dream starts only when due, after enough messages the user typed", async (
 	assert.equal(spawned[0].options.env.PI_TAPE_DREAM, "1");
 	assert.equal(spawned[0].options.detached, true);
 	assert.ok(["-p", "--no-session", "--no-mcp"].every((arg) => spawned[0].args.includes(arg)));
+	assert.equal(spawned[0].args[spawned[0].args.indexOf("--tools") + 1], "memory,tape");
 	assert.equal(spawned[0].args.includes("--model"), false);
 	assert.ok(fs.existsSync(lockPath));
 	const { id } = readState().lastRun;
@@ -97,25 +98,26 @@ test("a dream run edits only memory files and the next startup shows its diff on
 	const call = (toolName, input) => handlers.tool_call({ type: "tool_call", toolName, toolCallId: "call", input }, ctx);
 
 	await withDreamRun(async () => {
-		assert.equal(await call("edit", { path: "tape/memory/MEMORY.md" }), undefined);
-		// A leading `@` is part of the path from Pi 1.11.0, as Pi's tools take it.
-		assert.equal((await call("edit", { path: `@${index}` }))?.block, newPi || undefined);
-		assert.equal(await call("edit", { path: "tape/memory/my\u00A0note.md" }), undefined);
+		// Memory changes go through the memory tool, which holds the memory lock; Pi's own write and edit are refused.
+		for (const name of ["write", "edit", "read", "bash"]) assert.equal((await call(name, { path: index }))?.block, true, name);
+		assert.equal(await call("memory", { action: "list" }), undefined);
+		assert.equal(await call("memory", { action: "read", path: "kept.md" }), undefined);
+		assert.equal(await call("memory", { action: "edit", path: "MEMORY.md" }), undefined);
+		assert.equal(await call("memory", { action: "edit", path: "my\u00A0note.md" }), undefined);
 		// From Pi 1.11 edit takes an existing file by another spelling of its name; that file is backed up.
 		if (newPi) {
 			fs.writeFileSync(path.join(memory, "today’s notes.md"), "- notes\n");
-			assert.equal(await call("edit", { path: "tape/memory/today's notes.md" }), undefined);
+			assert.equal(await call("memory", { action: "edit", path: "today's notes.md" }), undefined);
 			assert.equal(fs.readFileSync(path.join(dreamDir, readState().lastRun.id, "today’s notes.md"), "utf-8"), "- notes\n");
 		}
-		assert.equal(await call("edit", { path: path.join(memory, "kept.md") }), undefined);
-		assert.equal(await call("write", { path: path.join(memory, "topic.md") }), undefined);
+		assert.equal(await call("memory", { action: "edit", path: path.join(memory, "kept.md") }), undefined);
+		assert.equal(await call("memory", { action: "write", path: "topic.md" }), undefined);
 		fs.symlinkSync(path.join(agentDir, "outside.md"), path.join(memory, "outside-link.md"));
-		assert.equal((await call("write", { path: path.join(memory, "outside-link.md") }))?.block, true);
-		assert.equal((await call("bash", { command: "touch /tmp/elsewhere" }))?.block, true);
+		assert.equal((await call("memory", { action: "write", path: "outside-link.md" }))?.block, true);
 		const running = readState().lastRun;
 		assert.equal(fs.readFileSync(path.join(dreamDir, running.id, "MEMORY.md"), "utf-8"), "- old\n");
-		for (const target of ["AGENTS.md", "skills/x/SKILL.md", "tape/memory/../notes.md", "/tmp/elsewhere.md"]) {
-			assert.equal((await call("edit", { path: target }))?.block, true, target);
+		for (const target of ["../AGENTS.md", "../skills/x/SKILL.md", "/tmp/elsewhere.md"]) {
+			assert.equal((await call("memory", { action: "edit", path: target }))?.block, true, target);
 		}
 		assert.equal((await call("tape", { action: "compact" }))?.block, true);
 		fs.writeFileSync(index, "- new\n- see topic.md\n");

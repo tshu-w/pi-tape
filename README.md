@@ -30,7 +30,7 @@ A `/tree` branch summary is asked for the same way, as the next request of the b
 
 ## Memory
 
-pi-tape stores memory in `<agent-dir>/tape/memory/`. `MEMORY.md` is the index loaded into every session. Other files contain details that the model reads when needed. The model reads and maintains these files with the `memory` tool, which works on this machine even when [pi-exec](https://github.com/tshu-w/pi-exec) runs other tools elsewhere. Each `write` and `edit` of the `memory` tool holds a lock on the directory, `<agent-dir>/tape/memory.lock`, which every `memory` tool takes, in any process, and replaces the file whole through a temporary file beside it, so its edits lose no other `memory` tool's update and a reader never sees a partial file from it. A Dream run writes with Pi's own `write` and `edit`, outside the lock.
+pi-tape stores memory in `<agent-dir>/tape/memory/`. `MEMORY.md` is the index loaded into every session. Other files contain details that the model reads when needed. The model reads and maintains these files with the `memory` tool, which works on this machine even when [pi-exec](https://github.com/tshu-w/pi-exec) runs other tools elsewhere. Each `write` and `edit` of the `memory` tool holds a lock on the directory, `<agent-dir>/tape/memory.lock`, which every `memory` tool takes, in any process, and replaces the file whole through a temporary file beside it, so its edits lose no other `memory` tool's update and a reader never sees a partial file from it. A Dream run changes memory with the `memory` tool too.
 
 ### Dream
 
@@ -40,7 +40,7 @@ Dream reviews memory against past sessions and consolidates it in the background
 "pi-tape": { "dream": { "enabled": true, "minHours": 24, "minMessages": 30, "model": null } }
 ```
 
-Dream runs when both conditions are met: `minHours` since the last runs started, and `minMessages` user messages no run reviewed. `model` selects a provider/modelId. `null` uses Pi's default model. A run reviews each session's entries no run reviewed, as Pi's compaction writes them, up to 200 KiB; while entries remain, the next run starts at once. A run uses only file and `tape` tools and stops as failed after 50 tool rounds. See [docs/SPEC.md](docs/SPEC.md#dream-input) for what the input keeps.
+Dream runs when both conditions are met: `minHours` since the last runs started, and `minMessages` user messages no run reviewed. `model` selects a provider/modelId. `null` uses Pi's default model. A run reviews each session's entries no run reviewed, as Pi's compaction writes them, up to 200 KiB; while entries remain, the next run starts at once. A run uses only the `memory` and `tape` tools and stops as failed after 50 tool rounds. See [docs/SPEC.md](docs/SPEC.md#dream-input) for what the input keeps.
 
 The notice is one line: how many runs, if more than one, how many memory files changed (or `no changes`), how many suggestions for other files such as `AGENTS.md` and skills the reports have, if any, and where the reports are; a failed run's starts `Dream failed: <error>`. Dream stores reports and backups in `<agent-dir>/tape/dream/`. The prompt is [`extensions/dream.md`](extensions/dream.md).
 

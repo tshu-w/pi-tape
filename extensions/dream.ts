@@ -171,7 +171,7 @@ function startRun(id: string, settings: DreamSettings, onExit?: () => void): voi
 	};
 	try {
 		const out = fs.openSync(reportPath(id), "w");
-		const args = [process.argv[1], "-p", "--no-session", "--no-mcp", "--tools", "read,write,edit,tape", ...(settings.model ? ["--model", settings.model] : []), DREAM_REQUEST];
+		const args = [process.argv[1], "-p", "--no-session", "--no-mcp", "--tools", "memory,tape", ...(settings.model ? ["--model", settings.model] : []), DREAM_REQUEST];
 		const child = spawn(process.execPath, args, { cwd: os.homedir(), detached: true, stdio: ["ignore", out, out], env: { ...process.env, [DREAM_ENV]: "1" } });
 		fs.closeSync(out);
 		if (child.pid) updateRun(id, run => ({ ...run, pid: child.pid }));
@@ -227,10 +227,12 @@ export const dreamHooks = {
 	toolCall(event: ToolCallEvent, ctx: ExtensionContext): ToolCallEventResult | undefined {
 		if (!process.env[DREAM_ENV]) return undefined;
 		if (event.toolName === "tape" && (event.input as { action?: unknown } | undefined)?.action === "compact") return { block: true, reason: "A dream run cannot compact the context." };
-		if (!["read", "write", "edit", "tape"].includes(event.toolName)) return { block: true, reason: "A dream run may only use read, write, edit, and tape." };
-		if (event.toolName !== "edit" && event.toolName !== "write") return undefined;
+		// Memory changes go through the memory tool, which writes within the memory lock.
+		if (!["memory", "tape"].includes(event.toolName)) return { block: true, reason: "A dream run may only use memory and tape." };
+		const input = event.input as { action?: unknown; path?: unknown } | undefined;
+		if (event.toolName !== "memory" || (input?.action !== "edit" && input?.action !== "write")) return undefined;
 		if (!activeRun) return { block: true, reason: "No active dream run; memory edits cannot be backed up." };
-		const target = realTarget((event.toolName === "edit" ? editPath : normalizePath)(ctx.cwd, String(event.input?.path ?? ""))), root = realTarget(memoryDir());
+		const target = realTarget((input.action === "edit" ? editPath : normalizePath)(memoryDir(), String(input.path ?? ""))), root = realTarget(memoryDir());
 		if (!isSubpath(root, target)) return { block: true, reason: `A dream run may only edit files in ${memoryDir()}.` };
 		const label = path.relative(root, target).split(path.sep).join("/");
 		if (!activeRun.originals.has(target)) {
