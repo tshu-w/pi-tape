@@ -113,15 +113,23 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 			lock.releaseLock(id);
 			throw new Error("memory: the Dream state could not be saved");
 		}
-		await startOrFail(durable, ext, id, { since, until: startedAt, startedAt, done: { reports: [], changed: [], suggestions: 0 } }, sources, context);
+		await startOrFail(durable, ext, id, { since, until: startedAt, startedAt, done: { reports: [], changed: [], suggestions: 0 } }, async () => sources, context);
 		return "started";
 	}
 
-	/** `start`; when it throws, run `id` ends failed: its report, the lock released, and the notice. */
-	async function startOrFail(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done }, sources: DreamSource[], context: Context) {
+	/**
+	 * `start` on the sources `sources()` gives; when either throws, run `id` ends failed: its conversation, if made,
+	 * marked finished (so recovery leaves it), its report, the lock released, and the notice.
+	 */
+	async function startOrFail(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done }, sources: () => Promise<DreamSource[]>, context: Context) {
+		const made: { cid?: ConversationId } = {};
 		try {
-			await start(durable, ext, id, run, sources, context);
+			await start(durable, ext, id, run, await sources(), made, context);
 		} catch (e) {
+			if (made.cid !== undefined) {
+				const cid = made.cid;
+				await durable.commit(async (tx) => { (await tx.doc(DreamMark, cid)).finished = true; }, context).catch((error) => reportError("memory", error));
+			}
 			const error = (e instanceof Error ? e.message : String(e)) || "Unknown error";
 			try {
 				fs.mkdirSync(dir(), { recursive: true });
@@ -134,7 +142,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 	}
 
 	/** One batch's run in a new Dream conversation. */
-	async function start(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done }, sources: DreamSource[], context: Context) {
+	async function start(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done }, sources: DreamSource[], made: { cid?: ConversationId }, context: Context) {
 		const ids = reportIds();
 		for (const old of ids.slice(0, Math.max(0, ids.length - (RUNS_KEPT - 1)))) { fs.rmSync(reportPath(old), { force: true }); fs.rmSync(dir(old), { recursive: true, force: true }); }
 		const batch = dreamBatch(sources);
@@ -148,6 +156,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 				(await tx.doc(DreamConversations)).ids.push(cid);
 			},
 		}, context);
+		made.cid = conv.id;
 		await conv.submit({ type: "input", content: batch.content }, context);
 	}
 
@@ -197,7 +206,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 				const now = Date.now(), next = newRunId(now, reportIds());
 				if (lock.writeLock(now, next, id)) {
 					handedOff = true;
-					const { sources } = await unread(durable, state.cursors ?? {}, Date.parse(mark.since), context);
+					const sources = async () => (await unread(durable, state.cursors ?? {}, Date.parse(mark.since), context)).sources;
 					return await startOrFail(durable, ext, next, { since: mark.since, until: mark.until, startedAt: new Date(now).toISOString(), done }, sources, context);
 				}
 			}
