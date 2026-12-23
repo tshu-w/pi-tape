@@ -98,3 +98,39 @@ export async function writeMemoryFile(root: string, file: string, content: strin
 		throw e;
 	}
 }
+
+/** The `memory` tool's texts, the same in every host. */
+export const TOOL_DESCRIPTION = "Read and update memory files. `list` lists them; `read` reads one; `write` creates or overwrites one; `edit` replaces exact text in one.";
+export const ACTIONS = ["list", "read", "write", "edit"] as const;
+export type Action = (typeof ACTIONS)[number];
+export const ACTION_DESCRIPTION = "Action to perform";
+export const PATH_DESCRIPTION = "Path to the file for read, write, and edit, relative to the memory directory";
+const FOR = { path: "read, write, and edit", offset: "read", limit: "read", content: "write", edits: "edit" } as const;
+const REQUIRED = { list: [], read: ["path"], write: ["path", "content"], edit: ["path", "edits"] } as const;
+
+/** Refuses an argument `action` does not take, and one it needs that is missing. */
+export function checkArgs(action: Action, args: Record<string, unknown>) {
+	for (const [name, value] of Object.entries(args)) if (value !== undefined && name in FOR && !FOR[name as keyof typeof FOR].includes(action)) throw new Error(`\`${name}\` is only valid for ${FOR[name as keyof typeof FOR]}.`);
+	for (const name of REQUIRED[action]) if (args[name] === undefined) throw new Error(`\`${name}\` is required for ${action}.`);
+}
+
+/** Bytes as Pi shows a size. */
+export const formatSize = (bytes: number) => bytes < 1024 ? `${bytes}B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)}KB` : `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+
+/** `list`'s answer: each memory file with its lines, size, and last change. */
+export function listText(dir: string) {
+	const rows = memoryFiles(dir).map(file => {
+		const full = path.join(dir, file), { lines, bytes } = sizeOf(fs.readFileSync(full, "utf8"));
+		return `${file}  ${lines} lines  ${formatSize(bytes)}  ${fs.statSync(full).mtime.toISOString().slice(0, 16).replace("T", " ")}`;
+	});
+	return rows.length ? rows.join("\n") : "No memory files.";
+}
+
+/** The notice for an index at 90% of either cap, else undefined. */
+export const nearLimit = (dir: string) => { const m = readIndex(dir); return m.lines >= MAX_LINES * 0.9 || m.bytes >= MAX_BYTES * 0.9 ? `[${INDEX} is at ${usageText(m)}. Tidy it: move details to other files.]` : undefined; };
+
+/** `content` with `notice` after its last text, a blank line between. */
+export const appendNotice = <T extends { type: string; text?: string }>(content: T[], notice: string): T[] => {
+	const last = content.findLastIndex(p => p.type === "text");
+	return content.map((p, i) => (i === last && p.type === "text" ? { ...p, text: `${p.text}\n\n${notice}` } : p));
+};

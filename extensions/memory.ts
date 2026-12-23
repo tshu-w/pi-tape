@@ -54,12 +54,9 @@ export function renderTextResult(result: { content: { type: string; text?: strin
 }
 
 const indexPath = () => path.join(memoryDir(), INDEX);
-const appendNotice = <T extends { type: string; text?: string }>(content: T[], notice: string): T[] => {
-	const last = content.findLastIndex(p => p.type === "text");
-	return content.map((p, i) => (i === last && p.type === "text" ? { ...p, text: `${p.text}\n\n${notice}` } : p));
-};
+const appendNotice = core.appendNotice;
 const readIndex = () => core.readIndex(memoryDir());
-const nearLimit = () => { const m = readIndex(); return m.lines >= MAX_LINES * 0.9 || m.bytes >= MAX_BYTES * 0.9 ? `[${INDEX} is at ${usageText(m)}. Tidy it: move details to other files.]` : undefined; };
+const nearLimit = () => core.nearLimit(memoryDir());
 function snapshot(entry: SessionEntry): Snapshot | undefined {
 	if (entry.type !== "custom" || entry.customType !== ENTRY_TYPE) return undefined;
 	const d = entry.data as Record<string, unknown> | undefined;
@@ -157,17 +154,15 @@ export function registerMemoryTool(pi: ExtensionAPI) {
 	const [read, write, edit] = [createReadToolDefinition("/"), createWriteToolDefinition("/"), createEditToolDefinition("/")];
 	const prop = (tool: { parameters: unknown }, name: string) => (tool.parameters as { properties: Record<string, any> }).properties[name];
 	const parameters = Type.Object({
-		action: stringEnum(["list", "read", "write", "edit"] as const, { description: "Action to perform" }),
-		path: Type.Optional(Type.String({ description: "Path to the file for read, write, and edit, relative to the memory directory" })),
+		action: stringEnum(core.ACTIONS, { description: core.ACTION_DESCRIPTION }),
+		path: Type.Optional(Type.String({ description: core.PATH_DESCRIPTION })),
 		offset: Type.Optional(prop(read, "offset")), limit: Type.Optional(prop(read, "limit")),
 		content: Type.Optional(prop(write, "content")), edits: Type.Optional(prop(edit, "edits")),
 	});
-	const FOR = { path: "read, write, and edit", offset: "read", limit: "read", content: "write", edits: "edit" } as const;
-	const REQUIRED = { list: [], read: ["path"], write: ["path", "content"], edit: ["path", "edits"] } as const;
 
 	pi.registerTool({
 		name: "memory", label: "Memory", constrainedSampling: { type: "json_schema", strict: "prefer" },
-		description: "Read and update memory files. `list` lists them; `read` reads one; `write` creates or overwrites one; `edit` replaces exact text in one.",
+		description: core.TOOL_DESCRIPTION,
 		promptSnippet: "Read and update memory files", parameters,
 		prepareArguments: (args: unknown) => { const { action, ...rest } = args as { action?: unknown }; return (action === "edit" ? { action, ...(edit.prepareArguments!(rest) as object) } : args) as never; },
 		renderCall: (args, theme, context) => renderToolCall("memory", args, theme, !context.isPartial, context.lastComponent),
@@ -180,15 +175,8 @@ export function registerMemoryTool(pi: ExtensionAPI) {
 		}),
 		async execute(id, params, signal, onUpdate, ctx) {
 			const { action, ...args } = params;
-			for (const [name, value] of Object.entries(args) as [keyof typeof FOR, unknown][]) if (value !== undefined && !FOR[name].includes(action)) throw new Error(`\`${name}\` is only valid for ${FOR[name]}.`);
-			for (const name of REQUIRED[action]) if (args[name] === undefined) throw new Error(`\`${name}\` is required for ${action}.`);
-			if (action === "list") {
-				const rows = memoryFiles().map(file => {
-					const full = path.join(memoryDir(), file), { lines, bytes } = sizeOf(fs.readFileSync(full, "utf8"));
-					return `${file}  ${lines} lines  ${formatSize(bytes)}  ${fs.statSync(full).mtime.toISOString().slice(0, 16).replace("T", " ")}`;
-				});
-				return { content: [{ type: "text" as const, text: rows.length ? rows.join("\n") : "No memory files." }], details: undefined };
-			}
+			core.checkArgs(action, args);
+			if (action === "list") return { content: [{ type: "text" as const, text: core.listText(memoryDir()) }], details: undefined };
 			const cwd = memoryDir();
 			const tool = action === "read" ? createReadToolDefinition(cwd, { operations: memoryOps.read }) : action === "write" ? createWriteToolDefinition(cwd, { operations: memoryOps.write }) : createEditToolDefinition(cwd, { operations: memoryOps.edit });
 			// A write or edit holds the memory lock, so an edit reads the file as no other writer will change it before its write.
