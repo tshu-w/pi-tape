@@ -110,7 +110,7 @@ const REQUIRED = { list: [], read: ["path"], write: ["path", "content"], edit: [
 
 /** Refuses an argument `action` does not take, and one it needs that is missing. */
 export function checkArgs(action: Action, args: Record<string, unknown>) {
-	for (const [name, value] of Object.entries(args)) if (value !== undefined && name in FOR && !FOR[name as keyof typeof FOR].includes(action)) throw new Error(`\`${name}\` is only valid for ${FOR[name as keyof typeof FOR]}.`);
+	for (const [name, value] of Object.entries(args) as [keyof typeof FOR, unknown][]) if (value !== undefined && !FOR[name].includes(action)) throw new Error(`\`${name}\` is only valid for ${FOR[name]}.`);
 	for (const name of REQUIRED[action]) if (args[name] === undefined) throw new Error(`\`${name}\` is required for ${action}.`);
 }
 

@@ -109,9 +109,28 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 		const id = newRunId(now, reportIds());
 		if (!lock.writeLock(now, id, "acquire")) return "locked";
 		const startedAt = new Date(now).toISOString();
-		updateState((s) => ({ ...s, lastAttempt: startedAt }));
-		await start(durable, ext, id, { since, until: startedAt, startedAt, done: { reports: [], changed: [], suggestions: 0 } }, sources, context);
+		if (!updateState((s) => ({ ...s, lastAttempt: startedAt }))) {
+			lock.releaseLock(id);
+			throw new Error("memory: the Dream state could not be saved");
+		}
+		await startOrFail(durable, ext, id, { since, until: startedAt, startedAt, done: { reports: [], changed: [], suggestions: 0 } }, sources, context);
 		return "started";
+	}
+
+	/** `start`; when it throws, run `id` ends failed: its report, the lock released, and the notice. */
+	async function startOrFail(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done }, sources: DreamSource[], context: Context) {
+		try {
+			await start(durable, ext, id, run, sources, context);
+		} catch (e) {
+			const error = (e instanceof Error ? e.message : String(e)) || "Unknown error";
+			try {
+				fs.mkdirSync(dir(), { recursive: true });
+				fs.writeFileSync(reportPath(id), `Dream failed: ${error}\nNo changes\n`);
+			} finally {
+				lock.releaseLock(id);
+			}
+			await notify(durable, addDone(run.done, { reports: [reportPath(id)], changed: [], suggestions: 0 }), error, context);
+		}
 	}
 
 	/** One batch's run in a new Dream conversation. */
@@ -132,56 +151,86 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 		await conv.submit({ type: "input", content: batch.content }, context);
 	}
 
-	/** Ends the run of Dream conversation `cid`: its report, cursors, notice, and the next batch while entries remain. */
-	async function finish(durable: Harness, ext: Extension, cid: ConversationId, end: RunEnd | undefined, context: Context) {
-		const mark = await durable.snapshot(DreamMark, cid, context) as DreamMarkState | undefined;
-		if (!mark?.run || mark.finished) return;
-		await durable.commit(async (tx) => { (await tx.doc(DreamMark, cid)).finished = true; }, context);
-		const { run: id } = mark;
-		let report = "", error: string | undefined;
-		if (end === undefined) error = "the dream run was interrupted";
-		else if (end.kind === "answered") {
-			const answer = (await durable.commit((tx) => tx.entry(end.answer), context))?.model?.[0] as any;
-			report = messageText(answer?.content, "\n");
-			error = answer?.stopReason === "error" || answer?.stopReason === "aborted" ? (answer.errorMessage || `model run ${answer.stopReason}`) : answer?.stopReason !== "stop" || !report.trim() ? "the run ended without a complete report" : undefined;
-		} else error = end.reason === "turn_limit" ? "the run ended turn_limit" : end.detail || "the run ended without an answer";
-		const memory = path.join(agentDir(), "tape", "memory"), changed: string[] = [];
-		for (const o of mark.originals) {
-			const backup = dir(id, o.label), now = readOptional(path.join(memory, o.label));
-			if (now === (o.existed ? readOptional(backup) : null)) fs.rmSync(backup, { force: true }); else changed.push(o.label);
-		}
-		if (!mark.originals.some((o) => o.existed && changed.includes(o.label))) fs.rmSync(dir(id), { recursive: true, force: true });
-		fs.mkdirSync(dir(), { recursive: true });
-		if (error === undefined) fs.writeFileSync(reportPath(id), report);
-		else {
-			const before = fs.existsSync(dir(id)) ? `\nMemory before the run: ${dir(id)}` : "";
-			fs.writeFileSync(reportPath(id), `Dream failed: ${error}\n${changed.length ? changedText(changed.length) : "No changes"}${before}\n${report && `\n${report}`}`);
-		}
-		const done = addDone(mark.done, { reports: [reportPath(id)], changed, suggestions: error === undefined ? suggestionCount(report) : 0 });
-		if (error === undefined) {
-			const state = updateState((s) => ({ ...s, cursors: { ...s.cursors, ...mark.advance }, lastSuccess: mark.startedAt }));
-			if (mark.more && state) {
-				const now = Date.now(), next = newRunId(now, reportIds());
-				if (lock.writeLock(now, next, id)) {
-					const { sources } = await unread(durable, state.cursors ?? {}, Date.parse(mark.since), context);
-					return start(durable, ext, next, { since: mark.since, until: mark.until, startedAt: new Date(now).toISOString(), done }, sources, context);
-				}
-			}
-		}
-		lock.releaseLock(id);
+	/** The one-line notice in the main conversation, outside the model's context. */
+	async function notify(durable: Harness, done: Done, error: string | undefined, context: Context) {
 		const main = await durable.conversation(await mainOf(context), context);
 		await main!.submit({ type: "write", entry: { kind: DreamNotice.kind, data: { text: outcome(done, error), failed: error !== undefined } } }, context);
 	}
 
-	/** Dream conversations whose run ended while no worker followed them: ended as interrupted. */
+	/** Ends the run of Dream conversation `cid` once: its report, cursors, notice, and the next batch while entries remain. */
+	async function finish(durable: Harness, ext: Extension, cid: ConversationId, end: RunEnd | undefined, context: Context) {
+		// Claimed in one commit, so a run is finished once.
+		const mark = await durable.commit(async (tx) => {
+			const doc = await tx.doc(DreamMark, cid);
+			if (!doc.run || doc.finished) return undefined;
+			doc.finished = true;
+			// A draft is a proxy: copied as JSON, as it is stored.
+			return JSON.parse(JSON.stringify(doc)) as DreamMarkState;
+		}, context);
+		if (!mark) return;
+		const { run: id } = mark;
+		let handedOff = false, done = mark.done, error: string | undefined;
+		try {
+			let report = "";
+			if (end === undefined) error = "the dream run was interrupted";
+			else if (end.kind === "answered") {
+				const answer = (await durable.commit((tx) => tx.entry(end.answer), context))?.model?.[0] as any;
+				report = messageText(answer?.content, "\n");
+				error = answer?.stopReason === "error" || answer?.stopReason === "aborted" ? (answer.errorMessage || `model run ${answer.stopReason}`) : answer?.stopReason !== "stop" || !report.trim() ? "the run ended without a complete report" : undefined;
+			} else error = end.reason === "turn_limit" ? "the run ended turn_limit" : end.detail || "the run ended without an answer";
+			const memory = path.join(agentDir(), "tape", "memory"), changed: string[] = [];
+			for (const o of mark.originals) {
+				const backup = dir(id, o.label), now = readOptional(path.join(memory, o.label));
+				if (now === (o.existed ? readOptional(backup) : null)) fs.rmSync(backup, { force: true }); else changed.push(o.label);
+			}
+			if (!mark.originals.some((o) => o.existed && changed.includes(o.label))) fs.rmSync(dir(id), { recursive: true, force: true });
+			const state = error === undefined ? updateState((s) => ({ ...s, cursors: { ...s.cursors, ...mark.advance }, lastSuccess: mark.startedAt })) : undefined;
+			if (error === undefined && !state) error = "the Dream state could not be saved";
+			fs.mkdirSync(dir(), { recursive: true });
+			if (error === undefined) fs.writeFileSync(reportPath(id), report);
+			else {
+				const before = fs.existsSync(dir(id)) ? `\nMemory before the run: ${dir(id)}` : "";
+				fs.writeFileSync(reportPath(id), `Dream failed: ${error}\n${changed.length ? changedText(changed.length) : "No changes"}${before}\n${report && `\n${report}`}`);
+			}
+			done = addDone(mark.done, { reports: [reportPath(id)], changed, suggestions: error === undefined ? suggestionCount(report) : 0 });
+			if (error === undefined && mark.more && state) {
+				const now = Date.now(), next = newRunId(now, reportIds());
+				if (lock.writeLock(now, next, id)) {
+					handedOff = true;
+					const { sources } = await unread(durable, state.cursors ?? {}, Date.parse(mark.since), context);
+					return await startOrFail(durable, ext, next, { since: mark.since, until: mark.until, startedAt: new Date(now).toISOString(), done }, sources, context);
+				}
+			}
+		} catch (e) {
+			error ??= (e instanceof Error ? e.message : String(e)) || "Unknown error";
+		} finally {
+			if (!handedOff) lock.releaseLock(id);
+		}
+		await notify(durable, done, error, context);
+	}
+
+	/** How the run of Dream conversation `cid` ended, from what is stored: undefined when it did not end. */
+	async function storedEnd(durable: Harness, cid: ConversationId, context: Context): Promise<RunEnd | undefined> {
+		const live = await durable.snapshot(LiveDoc, cid, context);
+		if (live?.run !== undefined) return undefined;
+		const failure = live?.runFailure;
+		if (failure) return { kind: "unanswered", reason: failure.reason, ...(failure.detail === undefined ? {} : { detail: failure.detail }), taskId: failure.taskId } as RunEnd;
+		const conv = await durable.conversation(cid, context);
+		const last = (await conv!.entries({}, 50, undefined, context)).items.find((e) => e.kind === "pi.assistant");
+		const message = last?.model?.[0] as { stopReason?: string } | undefined;
+		if (last && message?.stopReason === "stop") return { kind: "answered", reason: "answer", first: last.id, answer: last.id, last: last.id } as unknown as RunEnd;
+		return undefined;
+	}
+
+	/** Dream conversations whose run ended while no worker followed them: ended as they ended, else as interrupted. */
 	async function recover(durable: Harness, ext: Extension, context: Context) {
 		const ids = (await durable.snapshot(DreamConversations, context))?.ids ?? [];
 		for (const cid of ids) {
 			const mark = await durable.snapshot(DreamMark, cid as ConversationId, context) as DreamMarkState | undefined;
 			if (!mark?.run || mark.finished) continue;
-			const conv = await durable.conversation(cid as ConversationId, context);
 			const live = await durable.snapshot(LiveDoc, cid as ConversationId, context);
-			if (conv && live?.run === undefined) await finish(durable, ext, cid as ConversationId, undefined, context);
+			if (live?.run !== undefined) continue;
+			await finish(durable, ext, cid as ConversationId, await storedEnd(durable, cid as ConversationId, context), context);
 		}
 	}
 

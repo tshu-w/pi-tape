@@ -10,13 +10,14 @@ import * as core from "../core/memory.ts";
 import { type DreamMarkState, DreamMark } from "./own.ts";
 
 /** An environment over `dir` for Durable's file tools: paths kept in it, writes whole within the memory lock. */
-function memoryEnv(dir: string): ExecutionEnv {
+function memoryEnv(dir: string, beforeWrite: (full: string) => Promise<void>): ExecutionEnv {
 	const base = new NodeExecutionEnv({ cwd: dir });
 	return new Proxy(base, {
 		get(target, key) {
 			if (key === "absolutePath") return async (file: string) => ({ ok: true, value: core.guard(dir, file).full });
 			if (key === "writeFile")
 				return async (file: string, content: string | Uint8Array) => {
+					await beforeWrite(core.guard(dir, file).full);
 					await core.writeMemoryFile(dir, file, typeof content === "string" ? content : Buffer.from(content).toString("utf8"));
 					return { ok: true, value: undefined };
 				};
@@ -62,11 +63,8 @@ export function memoryTool(dir: () => string, backups: (run: string) => string) 
 			const root = dir();
 			if (action === "list") return { output: [{ type: "text" as const, text: core.listText(root) }] };
 			const tool = action === "read" ? read! : action === "write" ? write! : edit!;
-			const sub = Object.create(api, { env: { value: memoryEnv(root) } });
-			const run = async () => {
-				if (action !== "read") await backUp(root, args.path, api, context);
-				return await tool.execute(args, sub, context);
-			};
+			const sub = Object.create(api, { env: { value: memoryEnv(root, (full) => backUp(root, full, api, context)) } });
+			const run = async () => await tool.execute(args, sub, context);
 			const result = await (action === "read" ? run() : core.withMemoryLock(root, run, context.abortSignal));
 			const { structuredOutput: _, ...rest } = result as Record<string, any>;
 			if (action === "read") {
@@ -80,13 +78,12 @@ export function memoryTool(dir: () => string, backups: (run: string) => string) 
 		},
 	});
 
-	/** In a Dream conversation, the file's content before the run first changes it, kept once in its backups. */
-	async function backUp(root: string, file: string, api: any, context: Context) {
+	/** In a Dream conversation, file `full`'s content before the run first changes it, kept once in its backups. */
+	async function backUp(root: string, full: string, api: any, context: Context) {
 		const mark = (await api.snapshot(DreamMark, api.conversationId, context)) as DreamMarkState | undefined;
 		if (!mark?.run) return;
-		const label = core.guard(root, file).rel;
+		const label = core.guard(root, full).rel;
 		if (mark.originals.some((o) => o.label === label)) return;
-		const full = path.join(root, label);
 		const existed = fs.existsSync(full);
 		if (existed) {
 			const copy = path.join(backups(mark.run), label);

@@ -127,3 +127,36 @@ it("Dream reviews this session's conversations once due, changes memory with the
 	assert.deepEqual(notice.data, { text: `Dream: 1 file changed · 1 suggestion · report: ${path.join(dreamRoam, reports[0]!)}`, failed: false });
 	assert.equal(notice.model, undefined);
 });
+
+it("the Dream conversation has only the memory tool", async () => {
+	const durable = (await h.harness(context)).durable;
+	const { DreamConversations } = await import("../own.ts");
+	const ids = (await durable.snapshot(DreamConversations, context))!.ids;
+	assert.equal(ids.length, 1);
+	const agent = await (await durable.conversation(ids[0] as never, context))!.agent(context);
+	assert.deepEqual(agent.tools.map((tool) => tool.name), ["memory"]);
+});
+
+it("a failed run releases the lock, moves no cursor, and leaves a failed notice; its input leaves Dream's own conversations out", async () => {
+	const statePath = path.join(dreamRoam, "state.json");
+	const all = JSON.parse(fs.readFileSync(statePath, "utf8"));
+	const before = all.sessions[h.session];
+	all.sessions[h.session] = { ...before, lastAttempt: new Date(Date.now() - 2 * 3_600_000).toISOString() };
+	fs.writeFileSync(statePath, JSON.stringify(all));
+	queue.push(say("noted"));
+	await h.ask("I prefer green tea", context);
+	dream.push(fauxAssistantMessage([], { stopReason: "error", errorMessage: "invalid request" }));
+	const requests = dreamRequests.length;
+	// A new worker checks at its start (the old one checked within the hour).
+	await h.restart(context);
+	const durable = (await h.harness(context)).durable;
+	const main = (await durable.root(context))!;
+	const failed = await eventually(async () => (await main.entries({}, 50, undefined, context)).items.find((e) => e.kind === "tshuw.memory.dream" && (e.data as { failed: boolean }).failed));
+	assert.match((failed.data as { text: string }).text, /^Dream failed: /);
+	const input = dreamRequests[requests]!;
+	assert.match(input, /\n\[User\]: I prefer green tea\n/);
+	assert.doesNotMatch(input, /remember that I like tea/, "the cursor moved past the first run's entries");
+	assert.doesNotMatch(input, /# Dream input[\s\S]*# Dream input/, "Dream's own conversation is left out");
+	assert.deepEqual(JSON.parse(fs.readFileSync(statePath, "utf8")).sessions[h.session].cursors, before.cursors);
+	assert.equal(fs.existsSync(path.join(agentDir, "tape", "dream", "lock")), false);
+});
