@@ -71,3 +71,32 @@ test("a lock held by a process that is gone is reclaimed", async () => {
 });
 
 test.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));
+
+test("a holder working past the stale time keeps the lock, and a waiter that acquires after it is not reclaimed at once", async () => {
+	const { withMutex } = await loadExtension("../core/mutex");
+	const mutex = path.join(agentDir, "beat.lock"), STALE = 200;
+	const order = [];
+	let bHeld;
+	const a = withMutex(mutex, STALE, 5000, async (held) => {
+		order.push("a");
+		await new Promise((resolve) => setTimeout(resolve, 3 * STALE));
+		assert.equal(held(), true, "a's heartbeat kept the lock past the stale time");
+		order.push("a-end");
+	});
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	// b waits longer than the stale time before it acquires; c then tries at once.
+	const b = withMutex(mutex, STALE, 5000, async (held) => {
+		order.push("b");
+		bHeld = held;
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.equal(held(), true, "c did not reclaim b");
+		order.push("b-end");
+	});
+	const c = (async () => {
+		while (!bHeld) await new Promise((resolve) => setTimeout(resolve, 5));
+		return withMutex(mutex, STALE, 5000, async () => { order.push("c"); });
+	})();
+	await Promise.all([a, b, c]);
+	assert.deepEqual(order, ["a", "a-end", "b", "b-end", "c"]);
+	assert.equal(fs.existsSync(mutex), false);
+});

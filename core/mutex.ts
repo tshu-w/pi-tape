@@ -11,7 +11,10 @@ export const processAlive = (pid: number) => { try { process.kill(pid, 0); retur
  */
 function openMutex(mutex: string, staleMs: number) {
 	const owner = `${process.pid}-${randomUUID()}`, staged = `${mutex}.${owner}`;
-	const tryAcquire = () => { try { fs.renameSync(staged, mutex); return true; } catch { return false; } };
+	const marker = () => path.join(acquired ? mutex : staged, owner);
+	// The marker's mtime is the holder's last sign of life: set on acquisition, as it may have waited longer than `staleMs`.
+	const touch = () => { try { const now = new Date(); fs.utimesSync(marker(), now, now); } catch {} };
+	const tryAcquire = () => { try { fs.renameSync(staged, mutex); acquired = true; touch(); return true; } catch { return false; } };
 	let acquired = false;
 	fs.mkdirSync(staged); fs.writeFileSync(path.join(staged, owner), "");
 	return {
@@ -30,6 +33,7 @@ function openMutex(mutex: string, staleMs: number) {
 			return acquired;
 		},
 		held: () => fs.existsSync(path.join(mutex, owner)),
+		touch,
 		close() { try { const dir = acquired ? mutex : staged; fs.unlinkSync(path.join(dir, owner)); fs.rmdirSync(dir); } catch {} },
 	};
 }
@@ -58,6 +62,9 @@ export async function withMutex<T>(mutex: string, staleMs: number, waitMs: numbe
 			if (Date.now() > end) throw new Error(`Timed out waiting for ${mutex}.`);
 			await new Promise(resolve => setTimeout(resolve, 10));
 		}
-		return await fn(m.held);
+		// A holder still working renews its marker, so a slow write is not reclaimed as a stalled one.
+		const beat = setInterval(m.touch, Math.max(1, Math.floor(staleMs / 3)));
+		beat.unref();
+		try { return await fn(m.held); } finally { clearInterval(beat); }
 	} finally { m.close(); }
 }
