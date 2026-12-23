@@ -215,6 +215,19 @@ test("reload and branch navigation replay only updates on their branch at their 
 	assert.equal(oldBranch.filter((message) => message.role === "system" && message.sections?.memory?.includes("- changed")).length, 0);
 });
 
+test("a session copied without memory entries takes its base from the head as Pi wrote it, unwrapped", () => {
+	setIndex("- copied\n");
+	const raw = fixture().before();
+	const manager = SessionManager.inMemory("/work");
+	manager.appendMessage({ role: "system", content: "", sections: { memory: `<memory>\n${raw}\n</memory>`, other: "stable" }, timestamp: 1 });
+	manager.appendMessage(textMessage("user", "task"));
+	const f = fixture(manager);
+	assert.equal(f.before(), raw);
+	const request = f.request();
+	assert.equal(request[0].sections.memory, raw);
+	assert.equal(request.filter((message) => message.sections?.memory).length, 1, "no update for an unchanged index");
+});
+
 test("compaction folds the current index into the head and stops replaying old updates", () => {
 	const f = begin();
 	f.request();

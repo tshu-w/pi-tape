@@ -101,7 +101,9 @@ export function createMemory(pi: ExtensionAPI) {
 		}
 		if (!base) {
 			const init = boundary === null ? branch.find(e => e.type === "message" && e.message.role === "system" && e.message.sections?.memory) : undefined;
-			const section = init?.type === "message" && init.message.role === "system" ? init.message.sections?.memory : undefined;
+			const stored = init?.type === "message" && init.message.role === "system" ? init.message.sections?.memory : undefined;
+			// Pi stores a section inside its own tag; the base is the section as given to Pi.
+			const section = stored?.startsWith("<memory>\n") && stored.endsWith("\n</memory>") ? stored.slice(9, -10) : stored;
 			base = { boundary, kind: "base", section: section ?? readIndex().section, timestamp: Date.now() };
 			pi.appendEntry(ENTRY_TYPE, base);
 		}
