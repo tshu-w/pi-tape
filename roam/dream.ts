@@ -113,7 +113,8 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 			lock.releaseLock(id);
 			throw new Error("memory: the Dream state could not be saved");
 		}
-		await startOrFail(durable, ext, id, { since, until: startedAt, startedAt, done: { reports: [], changed: [], suggestions: 0 } }, async () => sources, context);
+		const previous = state.lastAttempt === undefined ? {} : { previousAttempt: state.lastAttempt };
+		await startOrFail(durable, ext, id, { since, until: startedAt, startedAt, done: { reports: [], changed: [], suggestions: 0 }, ...previous }, async () => sources, context);
 		return "started";
 	}
 
@@ -121,7 +122,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 	 * `start` on the sources `sources()` gives; when either throws, run `id` ends failed: its conversation, if made,
 	 * marked finished (so recovery leaves it), its report, the lock released, and the notice.
 	 */
-	async function startOrFail(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done }, sources: () => Promise<DreamSource[]>, context: Context) {
+	async function startOrFail(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done; previousAttempt?: string }, sources: () => Promise<DreamSource[]>, context: Context) {
 		const made: { cid?: ConversationId } = {};
 		try {
 			await start(durable, ext, id, run, await sources(), made, context);
@@ -142,7 +143,7 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 	}
 
 	/** One batch's run in a new Dream conversation. */
-	async function start(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done }, sources: DreamSource[], made: { cid?: ConversationId }, context: Context) {
+	async function start(durable: Harness, ext: Extension, id: string, run: { since: string; until: string; startedAt: string; done: Done; previousAttempt?: string }, sources: DreamSource[], made: { cid?: ConversationId }, context: Context) {
 		const ids = reportIds();
 		for (const old of ids.slice(0, Math.max(0, ids.length - (RUNS_KEPT - 1)))) { fs.rmSync(reportPath(old), { force: true }); fs.rmSync(dir(old), { recursive: true, force: true }); }
 		const batch = dreamBatch(sources);
@@ -178,6 +179,19 @@ export function roamDream(agentDir: () => string, session: string, mainOf: (cont
 		}, context);
 		if (!mark) return;
 		const { run: id } = mark;
+		// Its model not available (a model provider not applied yet): no attempt. The session is due again at once, its
+		// cursors and memory as they were; the report and backups go, and no notice is left.
+		if (end?.kind === "unanswered" && end.reason === "no_model" && mark.done.reports.length === 0) {
+			try {
+				updateState(({ lastAttempt: _, ...s }) => ({ ...s, ...(mark.previousAttempt === undefined ? {} : { lastAttempt: mark.previousAttempt }) }));
+				fs.rmSync(reportPath(id), { force: true });
+				fs.rmSync(dir(id), { recursive: true, force: true });
+			} finally {
+				lock.releaseLock(id);
+				lastCheck = Number.NEGATIVE_INFINITY;
+			}
+			return;
+		}
 		let handedOff = false, done = mark.done, error: string | undefined;
 		try {
 			let report = "";

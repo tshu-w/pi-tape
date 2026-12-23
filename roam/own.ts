@@ -20,6 +20,8 @@ export type DreamMarkState = {
 	done: { reports: string[]; changed: string[]; suggestions: number };
 	originals: DreamOriginal[];
 	finished: boolean;
+	/** The session's `lastAttempt` before this series, restored when its model is not available (no attempt). */
+	previousAttempt?: string;
 };
 
 export const DreamMark = defineDoc<DreamMarkState>({
