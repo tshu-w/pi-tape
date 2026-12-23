@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -10,23 +9,23 @@ import {
 	type ToolCallEvent, type ToolCallEventResult, type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { type Cursors, type Done, type DreamRun, dreamStore } from "../core/dream.js";
+import { processAlive } from "../core/mutex.js";
 import { isSubpath } from "./history.js";
 import { editPath, memoryDir, memoryFiles, normalizePath } from "./memory.js";
 
 export const DREAM_ENV = "PI_TAPE_DREAM";
-const ENTRY_TYPE = "tape-dream", HOUR_MS = 3_600_000, LOCK_STALE_MS = 2 * HOUR_MS, MUTEX_STALE_MS = 10_000;
+const ENTRY_TYPE = "tape-dream", HOUR_MS = 3_600_000;
 const RUNS_KEPT = 30, MAX_TURNS = 50, INPUT_BYTES = 200 * 1024;
 const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url)), DREAM_REQUEST = "Run the tape dream now.";
 
-export type Cursors = Record<string, string>;
-type Done = { reports: string[]; changed: string[]; suggestions: number };
-type DreamRun = { id: string; since: string; startedAt: string; until?: string; done?: Done; pid?: number; finishedAt?: string; noticed?: boolean; error?: string; text?: string };
-type DreamState = { lastAttempt?: string; lastSuccess?: string; firstSince?: string; lastRun?: DreamRun; cursors?: Cursors };
+export type { Cursors };
 type DreamSettings = { enabled: boolean; minHours: number; minMessages: number; model?: string };
 type DreamNotice = { text?: string; failed?: boolean; summary?: string; error?: string; report?: string };
 
 const dreamPath = (...p: string[]) => path.join(getAgentDir(), "tape", "dream", ...p);
 const reportPath = (id: string) => dreamPath(`${id}.md`);
+const { readState, writeState, updateRun, lockIsFresh, writeLock, releaseLock } = dreamStore(() => dreamPath());
 const readOptional = (file: string): string | null => { try { return fs.readFileSync(file, "utf-8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; } };
 const reportIds = () => { try { return fs.readdirSync(dreamPath()).filter(n => n.endsWith(".md")).map(n => n.slice(0, -3)).sort(); } catch { return []; } };
 
@@ -50,84 +49,6 @@ export function readDreamSettings(): DreamSettings {
 	}
 	return out;
 }
-
-function readState(): DreamState {
-	try {
-		const raw = JSON.parse(fs.readFileSync(dreamPath("state.json"), "utf-8"));
-		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-		const lr = raw.lastRun;
-		const lastRun: DreamRun | undefined = lr && typeof lr === "object" && !Array.isArray(lr) && typeof lr.id === "string" && typeof lr.since === "string" && typeof lr.startedAt === "string" ? {
-			id: lr.id, since: lr.since, startedAt: lr.startedAt,
-			...(typeof lr.pid === "number" ? { pid: lr.pid } : {}),
-			...(typeof lr.until === "string" ? { until: lr.until } : {}),
-			...(lr.done && typeof lr.done === "object" && Array.isArray(lr.done.reports) && Array.isArray(lr.done.changed) && typeof lr.done.suggestions === "number" ? { done: lr.done } : {}),
-			...(typeof lr.finishedAt === "string" ? { finishedAt: lr.finishedAt, ...(typeof lr.error === "string" ? { error: lr.error } : {}), ...(typeof lr.noticed === "boolean" ? { noticed: lr.noticed } : {}), ...(lr.noticed !== true && typeof lr.text === "string" ? { text: lr.text } : {}) } : {}),
-		} : undefined;
-		return {
-			...(typeof raw.lastAttempt === "string" ? { lastAttempt: raw.lastAttempt } : {}),
-			...(typeof raw.lastSuccess === "string" ? { lastSuccess: raw.lastSuccess } : {}),
-			...(typeof raw.firstSince === "string" ? { firstSince: raw.firstSince } : {}),
-			...(lastRun ? { lastRun } : {}),
-			...(raw.cursors && typeof raw.cursors === "object" && !Array.isArray(raw.cursors) ? { cursors: raw.cursors } : {}),
-		};
-	} catch { return {}; }
-}
-function writeState(state: DreamState): void {
-	fs.mkdirSync(dreamPath(), { recursive: true });
-	const tmp = `${dreamPath("state.json")}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-	fs.renameSync(tmp, dreamPath("state.json"));
-}
-const updateRun = (id: string, update: (run: DreamRun) => DreamRun) => { const s = readState(); if (s.lastRun?.id === id) writeState({ ...s, lastRun: update(s.lastRun) }); };
-
-const lockIsFresh = (now: number) => { try { return now - fs.statSync(dreamPath("lock")).mtimeMs < LOCK_STALE_MS; } catch { return false; } };
-const processAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } };
-const lockOwner = (lock: string) => { try { const p = fs.readFileSync(lock, "utf-8").trim().split(/\s+/); return p.length >= 3 ? p[2] : undefined; } catch { return undefined; } };
-
-function withLockMutex<T>(fn: (held: () => boolean) => T, retries = 0): T | undefined {
-	fs.mkdirSync(dreamPath(), { recursive: true });
-	const mutex = `${dreamPath("lock")}.mutex`, owner = `${process.pid}-${randomUUID()}`, staged = `${mutex}.${owner}`;
-	const tryAcquire = () => { try { fs.renameSync(staged, mutex); return true; } catch { return false; } };
-	let acquired = false;
-	try {
-		fs.mkdirSync(staged); fs.writeFileSync(path.join(staged, owner), "");
-		for (let i = 0; i <= retries; i++) {
-			acquired = tryAcquire();
-			if (!acquired) {
-				try {
-					const [holder] = fs.readdirSync(mutex);
-					if (holder) {
-						const marker = path.join(mutex, holder);
-						if (!(processAlive(Number(holder.split("-", 1)[0])) && Date.now() - fs.statSync(marker).mtimeMs < MUTEX_STALE_MS)) { fs.unlinkSync(marker); fs.rmdirSync(mutex); }
-					} else fs.rmdirSync(mutex);
-				} catch {}
-				acquired = tryAcquire();
-			}
-			if (acquired) break;
-			if (i < retries) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
-		}
-		return acquired ? fn(() => fs.existsSync(path.join(mutex, owner))) : undefined;
-	} catch { return undefined; } finally {
-		try { const dir = acquired ? mutex : staged; fs.unlinkSync(path.join(dir, owner)); fs.rmdirSync(dir); } catch {}
-	}
-}
-const writeLock = (now: number, id: string, mode: "acquire" | string) => withLockMutex(held => {
-	const lock = dreamPath("lock"), content = `${process.pid} ${new Date(now).toISOString()} ${id}\n`;
-	if (mode === "acquire") {
-		try { fs.writeFileSync(lock, content, { flag: "wx" }); return true; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false; }
-		if (lockIsFresh(now)) return false;
-	} else if (lockOwner(lock) !== mode) return false;
-	const tmp = `${lock}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, content);
-	if (!held()) { fs.rmSync(tmp); return false; }
-	fs.renameSync(tmp, lock);
-	return true;
-}, mode === "acquire" ? 0 : 20) ?? false;
-
-const releaseLock = (id: string) => void withLockMutex(held => {
-	const lock = dreamPath("lock"), owner = lockOwner(lock);
-	if ((owner ? owner === id : readState().lastRun?.id === id) && held()) fs.rmSync(lock, { force: true });
-}, 3);
 
 function newRunId(now: number): string {
 	const d = new Date(now), p = (n: number) => String(n).padStart(2, "0");

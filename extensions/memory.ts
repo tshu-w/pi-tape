@@ -9,11 +9,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type Component, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { isSubpath, stringEnum } from "./history.js";
+import * as core from "../core/memory.js";
+import { INDEX, MAX_BYTES, MAX_LINES, sizeOf, usageText } from "../core/memory.js";
+import { stringEnum } from "./history.js";
 
-const ENTRY_TYPE = "tape-memory", MAX_LINES = 100, MAX_BYTES = 10 * 1024, INDEX = "MEMORY.md";
-const CUT_NOTICE = "[MEMORY.md is cut at 100 lines/10KB; the rest is not loaded. Move details to other files.]";
-const INSTRUCTIONS = "Memory from past sessions: what you learned and should know without searching for it, such as the user's preferences and corrections, lasting facts and decisions, and where things live. It is shared by all sessions, in every project and environment.\nRead a file in the memory directory when its index line matches the task. Update memory when you learn something worth keeping.\nAGENTS.md takes precedence over memory.";
+const ENTRY_TYPE = "tape-memory";
 type Snapshot = { boundary: string | null; kind: "base"; section: string; timestamp: number } | { boundary: string | null; kind: "update"; role: "system" | "user"; section: string; timestamp: number };
 
 export const memoryDir = () => path.join(getAgentDir(), "tape", "memory");
@@ -29,10 +29,7 @@ export function editPath(cwd: string, raw: string) {
 	// As Pi's lookup: an entry, or an error other than absence, ends it there.
 	return candidates.find(c => { try { fs.lstatSync(c.absolutePath); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== "ENOENT"; } })?.absolutePath ?? normalizePath(cwd, raw);
 }
-export function memoryFiles(dir = memoryDir()): string[] {
-	try { return (fs.readdirSync(dir, { recursive: true, withFileTypes: true }) as fs.Dirent[]).filter(d => d.isFile()).map(d => path.relative(dir, path.join(d.parentPath, d.name)).split(path.sep).join("/")).sort(); }
-	catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
-}
+export const memoryFiles = (dir = memoryDir()) => core.memoryFiles(dir);
 export function renderToolCall(name: string, args: unknown, theme: { bold(t: string): string; fg(c: "toolTitle" | "text", t: string): string }, resultReady = false, last?: unknown): Text {
 	const entries = Object.entries((args ?? {}) as Record<string, unknown>).filter(([, v]) => v !== undefined);
 	let text = theme.fg("toolTitle", theme.bold(name)) + theme.fg("text", "(");
@@ -57,29 +54,11 @@ export function renderTextResult(result: { content: { type: string; text?: strin
 }
 
 const indexPath = () => path.join(memoryDir(), INDEX);
-const sizeOf = (s: string) => ({ lines: s ? s.split("\n").length - (s.endsWith("\n") ? 1 : 0) : 0, bytes: Buffer.byteLength(s) });
-const usageText = ({ lines, bytes }: { lines: number; bytes: number }) => `${lines}/${MAX_LINES} lines, ${(bytes / 1024).toFixed(1)}KB/10KB`;
 const appendNotice = <T extends { type: string; text?: string }>(content: T[], notice: string): T[] => {
 	const last = content.findLastIndex(p => p.type === "text");
 	return content.map((p, i) => (i === last && p.type === "text" ? { ...p, text: `${p.text}\n\n${notice}` } : p));
 };
-function readIndex() {
-	let content = "";
-	try { content = fs.readFileSync(indexPath(), "utf-8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-	const { lines, bytes } = sizeOf(content);
-	let retained = content;
-	if (lines > MAX_LINES || bytes > MAX_BYTES) {
-		retained = "";
-		for (let i = 0, s = 0, retainedBytes = 0; i < MAX_LINES && s < content.length; i++) {
-			const nl = content.indexOf("\n", s), e = nl === -1 ? content.length : nl + 1, line = content.slice(s, e);
-			const next = retainedBytes + Buffer.byteLength(line, "utf-8");
-			if (next > MAX_BYTES) break;
-			retained += line; retainedBytes = next; s = e;
-		}
-		retained = `${retained}\n${CUT_NOTICE}`;
-	}
-	return { section: `${INSTRUCTIONS}\n\n<memory path="${INDEX}">\n${retained.trimEnd()}\n</memory>`, lines, bytes };
-}
+const readIndex = () => core.readIndex(memoryDir());
 const nearLimit = () => { const m = readIndex(); return m.lines >= MAX_LINES * 0.9 || m.bytes >= MAX_BYTES * 0.9 ? `[${INDEX} is at ${usageText(m)}. Tidy it: move details to other files.]` : undefined; };
 function snapshot(entry: SessionEntry): Snapshot | undefined {
 	if (entry.type !== "custom" || entry.customType !== ENTRY_TYPE) return undefined;
@@ -165,33 +144,9 @@ export function createMemory(pi: ExtensionAPI) {
 	};
 }
 
-function guard(file: string): { full: string; rel: string } {
-	const outside = () => new Error("`path` must be a file in the memory directory.");
-	const root = memoryDir(), full = path.resolve(root, file);
-	if (!isSubpath(root, full)) throw outside();
-	const rel = path.relative(root, full);
-	for (let at = root, parts = rel.split(path.sep), i = 0; i < parts.length; i++) {
-		at = path.join(at, parts[i]!);
-		try { if (fs.lstatSync(at).isSymbolicLink()) throw new Error(`\`path\` must not go through a symbolic link: ${path.relative(root, at).split(path.sep).join("/")}`); }
-		catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") break; throw e; }
-	}
-	if (fs.existsSync(root)) {
-		const realRoot = fs.realpathSync(root);
-		for (let cur = full; ; cur = path.dirname(cur)) {
-			try { const real = fs.realpathSync(cur); if (real !== realRoot && !real.startsWith(realRoot + path.sep)) throw outside(); break; }
-			catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw e; }
-		}
-	}
-	return { full, rel: rel.split(path.sep).join("/") };
-}
-
-const isIndex = (file: string) => guard(file).rel.toLowerCase() === INDEX.toLowerCase();
-async function writeMemoryFile(file: string, content: string) {
-	const m = sizeOf(content);
-	if (isIndex(file) && (m.lines > MAX_LINES || m.bytes > MAX_BYTES)) throw new Error(`${INDEX} would be ${usageText(m)}. Keep it within the limit: move details to other files.`);
-	await fs.promises.mkdir(path.dirname(guard(file).full), { recursive: true });
-	await fs.promises.writeFile(guard(file).full, content);
-}
+const guard = (file: string) => core.guard(memoryDir(), file);
+const isIndex = (file: string) => core.isIndex(memoryDir(), file);
+const writeMemoryFile = (file: string, content: string) => core.writeMemoryFile(memoryDir(), file, content);
 const memoryOps = {
 	read: { readFile: (f: string) => fs.promises.readFile(guard(f).full), access: (f: string) => fs.promises.access(guard(f).full, fs.constants.R_OK) },
 	write: { writeFile: writeMemoryFile, mkdir: async () => {} },
@@ -236,7 +191,9 @@ export function registerMemoryTool(pi: ExtensionAPI) {
 			}
 			const cwd = memoryDir();
 			const tool = action === "read" ? createReadToolDefinition(cwd, { operations: memoryOps.read }) : action === "write" ? createWriteToolDefinition(cwd, { operations: memoryOps.write }) : createEditToolDefinition(cwd, { operations: memoryOps.edit });
-			const result = await tool.execute(id, args as never, signal, onUpdate, { ...ctx, cwd }) as { content: { type: string; text?: string }[]; details?: any };
+			// A write or edit holds the memory lock, so an edit reads the file as no other writer will change it before its write.
+			const run = async () => await tool.execute(id, args as never, signal, onUpdate, { ...ctx, cwd }) as { content: { type: string; text?: string }[]; details?: any };
+			const result = await (action === "read" ? run() : core.withMemoryLock(cwd, run, signal));
 			if (action === "read") {
 				const line = Math.max((args as { offset?: number }).offset ?? 1, 1);
 				const more = (result.details?.truncation?.totalLines ?? 0) > 1 ? ` Use offset=${line + 1} to continue.` : "";
