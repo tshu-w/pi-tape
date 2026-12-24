@@ -27,6 +27,8 @@ type DreamNotice = { text?: string; failed?: boolean; summary?: string; error?: 
 
 const dreamPath = (...p: string[]) => path.join(getAgentDir(), "tape", "dream", ...p);
 const reportPath = (id: string) => dreamPath(`${id}.md`);
+/** What the run's process wrote to stderr (Pi's extension errors among it): kept out of its report. */
+const logPath = (id: string) => dreamPath(`${id}.log`);
 const { readState, writeState, updateRun, lockIsFresh, writeLock, releaseLock } = dreamStore(() => dreamPath());
 const readOptional = (file: string): string | null => { try { return fs.readFileSync(file, "utf-8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; } };
 const reportIds = () => { try { return fs.readdirSync(dreamPath()).filter(n => n.endsWith(".md")).map(n => n.slice(0, -3)).sort(); } catch { return []; } };
@@ -157,7 +159,7 @@ export async function maybeStartDream(mode: string, now = Date.now(), onExit?: (
 
 function startRun(id: string, settings: DreamSettings, onExit?: () => void): void {
 	const ids = reportIds();
-	for (const old of ids.slice(0, Math.max(0, ids.length - (RUNS_KEPT - 1)))) { fs.rmSync(reportPath(old), { force: true }); fs.rmSync(dreamPath(old), { recursive: true, force: true }); }
+	for (const old of ids.slice(0, Math.max(0, ids.length - (RUNS_KEPT - 1)))) { fs.rmSync(reportPath(old), { force: true }); fs.rmSync(logPath(old), { force: true }); fs.rmSync(dreamPath(old), { recursive: true, force: true }); }
 	const fail = (error: unknown) => {
 		const msg = (error instanceof Error ? error.message : String(error)) || "Unknown error";
 		try { fs.writeFileSync(reportPath(id), `Dream failed: ${msg}\nNo changes\n`); } catch {}
@@ -170,10 +172,10 @@ function startRun(id: string, settings: DreamSettings, onExit?: () => void): voi
 		onExit?.();
 	};
 	try {
-		const out = fs.openSync(reportPath(id), "w");
+		const out = fs.openSync(reportPath(id), "w"), err = fs.openSync(logPath(id), "w");
 		const args = [process.argv[1], "-p", "--no-session", "--no-mcp", "--tools", "memory,tape", ...(settings.model ? ["--model", settings.model] : []), DREAM_REQUEST];
-		const child = spawn(process.execPath, args, { cwd: os.homedir(), detached: true, stdio: ["ignore", out, out], env: { ...process.env, [DREAM_ENV]: "1" } });
-		fs.closeSync(out);
+		const child = spawn(process.execPath, args, { cwd: os.homedir(), detached: true, stdio: ["ignore", out, err], env: { ...process.env, [DREAM_ENV]: "1" } });
+		fs.closeSync(out); fs.closeSync(err);
 		if (child.pid) updateRun(id, run => ({ ...run, pid: child.pid }));
 		child.on("error", fail); if (onExit) child.on("exit", follow); child.unref();
 	} catch (error) { fail(error); }
@@ -185,7 +187,8 @@ export function showDreamNotice(pi: ExtensionAPI, now = Date.now()): void {
 	let error = run.finishedAt ? run.error : undefined;
 	if (!run.finishedAt) {
 		const answer = readOptional(reportPath(run.id)) ?? "";
-		error = answer.replace(/\x1b\[[0-9;]*m/g, "").split("\n").map(l => l.trim()).filter(Boolean).slice(-3).join(" · ").slice(-300) || "the dream process exited without a result";
+		// A process that died says why on stderr, else in its answer.
+		error = (readOptional(logPath(run.id)) || answer).replace(/\x1b\[[0-9;]*m/g, "").split("\n").map(l => l.trim()).filter(Boolean).slice(-3).join(" · ").slice(-300) || "the dream process exited without a result";
 		try { fs.writeFileSync(reportPath(run.id), `Dream failed: ${error}\nNo changes\n${answer && `\n${answer}`}`); } catch {}
 		releaseLock(run.id);
 	}

@@ -246,7 +246,7 @@ A run takes the oldest of these entries, each session's in the order written, un
 
 Dream uses only `memory` and `tape`, edits only the memory directory, and backs up each file before its first edit. Changes proposed for other files go into the report as suggestions. Dream's final answer is saved as the report. A run stops after 50 tool rounds and fails with `the run ended turn_limit`. A failed run's report starts with `Dream failed: <error>`, a line on what it changed, and `Memory before the run: <backup directory>` when it changed something, then its answer. The first interactive session that goes idle after the run shows the notice (§7). Only a run that settles with a normal stop and a nonempty report counts as successful; otherwise it fails with `the run ended without a complete report`, or `the run ended without an answer` when there is no reply.
 
-Dream stores reports and backups for the last 30 runs in `<agent-dir>/tape/dream/`. A lock prevents a second run from starting; Dream ignores locks older than two hours.
+Dream stores reports, backups, and each run's stderr as `<id>.log` for the last 30 runs in `<agent-dir>/tape/dream/`; the report holds only the run's answer. A lock prevents a second run from starting; Dream ignores locks older than two hours.
 
 ```text
 Memory maintenance, run unattended: no one will answer questions, and your final answer is saved as the report.
