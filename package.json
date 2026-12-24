@@ -30,7 +30,7 @@
 		"@earendil-works/pi-coding-agent": ">=1.1.0",
 		"@earendil-works/pi-tui": ">=1.1.0",
 		"typebox": "*",
-		"@earendil-works/pi-roam": "^1.11.0"
+		"@earendil-works/pi-roam": "^1.10.0"
 	},
 	"devDependencies": {
 		"@earendil-works/pi-agent-core": "^1.9.0",
